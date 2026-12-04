@@ -1,0 +1,22 @@
+[project]
+name = "agentsview-shipper"
+version = "0.1.0"
+description = "Ship native coding-agent sessions to a private rsync archive."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+license = "MIT"
+license-files = ["LICENSE"]
+
+[project.scripts]
+agentsview-shipper = "agentsview_shipper.cli:main"
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = ["pytest>=8.3", "ruff>=0.9"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

@@ -1,0 +1,7 @@
+# Merge into the config created by `agentsview-shipper init --transport tailscale`.
+# Replace the example hostname with the center's Tailscale IP or MagicDNS name.
+transport = "tailscale"
+machine_name = "example-desktop"
+central_ts_host = "archive.tailnet.example"
+rsync_user = "agentsview-rsync"
+rsync_module = "example-desktop"

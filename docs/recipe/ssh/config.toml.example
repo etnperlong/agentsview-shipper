@@ -1,0 +1,5 @@
+# Merge these settings into the config created by `agentsview-shipper init`.
+transport = "ssh"
+machine_name = "example-desktop"
+ssh_host = "agentsview-center"
+ssh_path = "/srv/agentsview-archive/example-desktop"

@@ -1,0 +1,7 @@
+# Copy this stanza to ~/.ssh/config and replace the example values.
+Host agentsview-center
+    HostName archive.example.org
+    User shipper
+    Port 22
+    IdentityFile ~/.ssh/agentsview_ed25519
+    IdentitiesOnly yes
