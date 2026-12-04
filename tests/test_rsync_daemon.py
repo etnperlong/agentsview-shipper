@@ -1,0 +1,106 @@
+import os
+import shutil
+import socket
+import subprocess
+import time
+
+import pytest
+
+from agentsview_shipper.transport import Rsync, probe_rsync
+
+
+def test_real_daemon_receives_nested_files_and_never_removes_old_ones(tmp_path):
+    binary = shutil.which("rsync")
+    if binary is None:
+        pytest.skip("rsync executable unavailable")
+    caps = probe_rsync(binary)
+    if not (caps.mkpath and caps.from0):
+        pytest.skip("rsync lacks --mkpath or --from0")
+
+    module = tmp_path / "module"
+    module.mkdir()
+    partials = module / ".agentsview-partial"
+    partials.mkdir(mode=0o700)
+    src = tmp_path / "src"
+    (src / "year").mkdir(parents=True)
+    path = src / "year/file with\nnewline.jsonl"
+    path.write_text("fixture\n")
+    snapshot = tmp_path / "opencode.db"
+    snapshot.write_bytes(b"synthetic snapshot" * 4096)
+    secrets = tmp_path / "secrets"
+    secrets.write_text("fixture:random-test-password\n")
+    secrets.chmod(0o600)
+    password = tmp_path / "password"
+    password.write_text("random-test-password\n")
+    password.chmod(0o600)
+    config = tmp_path / "rsyncd.conf"
+    is_root = os.getuid() == 0
+    identity = f"uid = {os.getuid()}\ngid = {os.getgid()}" if is_root else ""
+    config.write_text(f"""address = 127.0.0.1
+use chroot = {'yes' if is_root else 'no'}
+list = no
+read only = no
+write only = yes
+strict modes = yes
+refuse options = delete* inplace append* remove-source-files links devices specials
+incoming chmod = Du=rwx,Dg=rx,Do=,Fu=rw,Fg=r,Fo=
+
+[machine]
+path = {module}
+{identity}
+auth users = fixture
+secrets file = {secrets}
+""")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+
+    class LoopbackRsync(Rsync):
+        def _url(self, destination, *, directory):
+            url = super()._url(destination, directory=directory)
+            return url.replace("@100.127.255.240/", f"@127.0.0.1:{port}/", 1)
+
+    with subprocess.Popen(
+        [binary, "--daemon", "--no-detach", f"--port={port}", f"--config={config}"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    ) as daemon:
+        try:
+            deadline = time.monotonic() + 3
+            while True:
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                        break
+                except ConnectionRefusedError:
+                    if daemon.poll() is not None or time.monotonic() >= deadline:
+                        pytest.fail("fixture rsyncd did not start on loopback")
+                    time.sleep(0.02)
+
+            remote = LoopbackRsync(caps, binary, "100.127.255.240", "fixture", "machine", password)
+            remote.check()
+            assert list(module.iterdir()) == [partials]
+            sent = remote.send_files(src, [f"year/{path.name}"], "codex/sessions")
+            assert sent.transferred_files == 1
+            assert sent.literal_data_bytes == path.stat().st_size
+            assert sent.total_bytes_sent > 0
+            copied = module / "codex/sessions/year" / path.name
+            assert copied.read_bytes() == path.read_bytes()
+            unchanged = remote.send_files(src, [f"year/{path.name}"], "codex/sessions")
+            assert unchanged.transferred_files == 0
+            assert unchanged.literal_data_bytes == 0
+            assert unchanged.total_bytes_sent > 0
+            path.unlink()
+            other = src / "new.jsonl"
+            other.write_text("new fixture\n")
+            assert remote.send_files(src, [other.name], "codex/sessions").transferred_files == 1
+            assert copied.is_file()
+            first = remote.send_snapshot(snapshot, "opencode/opencode.db")
+            assert first.transferred_files == 1
+            assert first.literal_data_bytes == snapshot.stat().st_size
+            snapshot.write_bytes(b"changed" + snapshot.read_bytes()[7:])
+            delta = remote.send_snapshot(snapshot, "opencode/opencode.db")
+            assert 0 < delta.literal_data_bytes < first.literal_data_bytes
+            assert delta.total_bytes_sent > 0
+            assert (module / "opencode/opencode.db").read_bytes() == snapshot.read_bytes()
+        finally:
+            daemon.terminate()
+            daemon.wait(timeout=5)
