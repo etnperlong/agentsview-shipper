@@ -35,6 +35,7 @@ def cfg(tmp_path):
     password.chmod(0o600)
     return SimpleNamespace(
         transport="tailscale", ssh_host="", ssh_path="",
+        bwlimit_kib=0,
         state_dir=tmp_path / "state", central_ts_host="center.tailnet.example",
         rsync_user="agentsview-rsync", rsync_module="desk", rsync_bin="rsync", password_file=password,
         omp=tmp_path / "omp", claude=tmp_path / "claude", codex_sessions=tmp_path / "codex/sessions",
@@ -76,21 +77,34 @@ class Recorder:
         self.calls = []
         self.staged = []
         self.fail_destination = ""
+        self.limits = []
+        self.inventory_error = None
 
     def check(self):
         pass
 
-    def send_files(self, root, files, destination):
+    def inventory(self, agent):
+        if self.inventory_error:
+            raise self.inventory_error
+        return 3, 4096
+
+    def plan_files(self, root, paths, destination):
+        return TransferStats(len(paths), transfer_size_bytes=23)
+
+    def send_files(self, root, files, destination, *, bwlimit=0, update=None):
         self.calls.append((destination, files))
+        self.limits.append(bwlimit)
         if destination == self.fail_destination:
             raise TransportError("receiver rejected the transfer")
-        return TransferStats(len(files), 23, 100)
+        if update is not None:
+            update(23)
+        return TransferStats(len(files), 23, 100, transfer_size_bytes=23)
 
-    def send_snapshot(self, path, destination):
+    def send_snapshot(self, path, destination, **options):
         self.staged.append(path)
         with sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True) as conn:
             assert conn.execute("SELECT message FROM turns").fetchone() == ("fixture",)
-        return self.send_files(path.parent, [path.name], destination)
+        return self.send_files(path.parent, [path.name], destination, **options)
 
 
 @pytest.fixture
@@ -142,6 +156,52 @@ def test_failure_does_not_checkpoint_or_leave_snapshot(cfg, remote, tmp_path, ca
     assert _run(cfg, ("opencode",), force=True)["agents"]["opencode"]["status"] == "synced"
     assert len(remote.calls) == count + 1
     assert all(not path.parent.exists() for path in remote.staged)
+
+
+def test_live_omp_prints_plan_progress_and_remote_counts_to_stderr(cfg, remote, tmp_path, capsys, monkeypatch):
+    _file(cfg.omp, "one.jsonl", "data")
+    config = tmp_path / "shipper.toml"
+    config.write_text("".join(
+        f"{key} = {json.dumps(str(getattr(cfg, key)))}\n" for key in (
+            "central_ts_host", "rsync_user", "rsync_module", "password_file", "state_dir", "omp",
+        )
+    ) + "bwlimit_kib = 512\n")
+    command = ["sync", "--config", str(config), "--agent", "omp", "--json"]
+    assert main([*command, "--bwlimit", "256"]) == 0
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out)["agents"]["omp"]
+    assert (summary["remote_files"], summary["remote_bytes"], summary["transferred_files"]) == (3, 4096, 1)
+    assert "local 1 candidate file(s), 4 B" in captured.err
+    assert "remote 3 file(s), 4.00 KiB" in captured.err
+    assert "23 B planned for transfer" in captured.err
+    assert any("%" in line and "23 B" in line for line in captured.err.splitlines())
+    assert "\r" not in captured.err
+    assert "remote 3 file(s)" in (cfg.state_dir / "agentsview-shipper.log").read_text()
+
+    remote.inventory_error = TransportError("receiver is write-only")
+    assert main(command) == 0
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out)["agents"]["omp"]
+    assert summary["remote_files"] is None and summary["remote_bytes"] is None
+    assert "remote inventory unavailable" in captured.err
+    assert remote.limits == [256, 512]
+    assert main([*command, "--bwlimit", "0"]) == 0
+    assert remote.limits[-1] == 0
+    capsys.readouterr()
+    assert main([*command, "--no-progress"]) == 0
+    captured = capsys.readouterr()
+    assert not captured.err and "remote_files" not in json.loads(captured.out)["agents"]["omp"]
+    assert remote.limits[-1] == 512
+
+    reader = Recorder()
+    monkeypatch.setattr(sync, "SshRsync", lambda caps, binary, host, path: reader)
+    with config.open("a") as handle:
+        handle.write('ssh_host = "inventory.example.org"\nssh_path = "/srv/archive/test"\n')
+    assert main([*command, "--inventory-via-ssh"]) == 0
+    summary = json.loads(capsys.readouterr().out)["agents"]["omp"]
+    assert (summary["remote_files"], summary["remote_bytes"]) == (3, 4096)
+    assert reader.calls == []
+    assert len(remote.calls) == 5
 
 
 def test_ssh_doctor_and_push_do_not_need_tailnet_or_daemon_password(cfg, remote, tmp_path, monkeypatch, capsys):

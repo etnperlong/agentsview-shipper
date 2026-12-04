@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 from .config import _host as _config_host
 from .config import _ssh_path as _config_path
@@ -52,6 +52,7 @@ _MODULE_MARKERS = ("unknown module", "module not found", "no such module")
 _OPTION_MARKERS = ("unknown option", "unrecognized option", "unsupported option")
 _PROTOCOL_MARKERS = ("protocol version", "protocol mismatch", "incompatible rsync")
 _SPACE_MARKERS = ("no space left", "disk quota exceeded")
+_WRITE_ONLY_MARKERS = ("write only", "write-only")
 # SSH failures report connection-closed markers too, so these win over _OFFLINE_MARKERS.
 _SSH_HOST_KEY_MARKERS = (
     "host key verification failed",
@@ -73,7 +74,8 @@ _REMOTE_RSYNC_MARKERS = (
     "unknown command: rsync",
 )
 _STATS = re.compile(
-    r"(?mi)^(Number of (?:regular )?files transferred|Literal data|Total bytes sent):"
+    r"(?mi)^(Number of (?:regular )?files transferred|Literal data|Total bytes sent"
+    r"|Total transferred file size):"
     r"[ \t]*([0-9][0-9,]*)(?:[ \t]+bytes?)?[ \t\r]*$"
 )
 
@@ -91,6 +93,7 @@ class TransferStats:
     transferred_files: int = 0
     literal_data_bytes: int | None = 0
     total_bytes_sent: int | None = 0
+    transfer_size_bytes: int | None = None
 
     def add(self, other: TransferStats) -> None:
         self.transferred_files += other.transferred_files
@@ -102,6 +105,11 @@ class TransferStats:
         self.total_bytes_sent = (
             self.total_bytes_sent + other.total_bytes_sent
             if self.total_bytes_sent is not None and other.total_bytes_sent is not None
+            else None
+        )
+        self.transfer_size_bytes = (
+            self.transfer_size_bytes + other.transfer_size_bytes
+            if self.transfer_size_bytes is not None and other.transfer_size_bytes is not None
             else None
         )
 
@@ -171,6 +179,8 @@ def _failed(action: str, proc: subprocess.CompletedProcess) -> TransportError:
         reason, offline = "authentication failed", False
     elif any(marker in stderr for marker in _MODULE_MARKERS):
         reason, offline = "unknown rsync module", False
+    elif any(marker in stderr for marker in _WRITE_ONLY_MARKERS):
+        reason, offline = "remote module is write-only", False
     elif any(marker in stderr for marker in _PERMISSION_MARKERS):
         reason, offline = "permission denied", False
     elif any(marker in stderr for marker in _OPTION_MARKERS):
@@ -195,7 +205,12 @@ def _transfer_stats(action: str, proc: subprocess.CompletedProcess) -> TransferS
     files = counters.get("number of regular files transferred", counters.get("number of files transferred"))
     if files is None:
         raise TransportError(f"{action} did not report a regular-file transfer count")
-    return TransferStats(files, counters.get("literal data"), counters.get("total bytes sent"))
+    return TransferStats(
+        files,
+        counters.get("literal data"),
+        counters.get("total bytes sent"),
+        counters.get("total transferred file size"),
+    )
 
 
 def probe_rsync(binary: str) -> RsyncCapabilities:
@@ -390,13 +405,27 @@ class _Transfer:
         proc = _run(argv, timeout=_CHECK_TIMEOUT, input_data=input_data)
         self._require_ok("rsync check", proc)
 
-    def send_files(self, root: Path, paths: Sequence[str], destination: str) -> TransferStats:
-        """Upload *paths* under *root* and return rsync's transfer statistics."""
-        self._guard_sync()
+    def _live(
+        self, argv: list[str], update: Callable[[int | None], None] | None
+    ) -> subprocess.CompletedProcess:
+        if update is None:
+            return _run(argv, timeout=None)
+        from .progress import run_with_progress
+
+        return run_with_progress(argv, _clean_env(), update)
+
+    def _file_batch(
+        self,
+        root: Path,
+        paths: Sequence[str],
+        destination: str,
+        *,
+        dry_run: bool,
+        bwlimit: int,
+        update: Callable[[int | None], None] | None,
+    ) -> tuple[list[str], Path]:
+        """Build one file-list push argv and return it with its temporary list path."""
         remote = self._remote(destination, directory=True)
-        paths = list(paths)
-        if not paths:
-            return TransferStats()
         root = Path(root)
         if not root.is_dir():
             raise TransportError("source root is not a directory")
@@ -419,33 +448,87 @@ class _Transfer:
         list_file = tempfile.NamedTemporaryFile(
             mode="wb", prefix="agentsview-files-", delete=False
         )
+        list_path = Path(list_file.name)
         try:
             with list_file:
                 list_file.write(b"\x00".join(encoded) + b"\x00")
-            argv = [
-                self.binary,
-                *self._common_args(),
-                "-t",
-                "--no-dirs",
-                "--mkpath",
-                f"--partial-dir={self._partial_dir()}",
-                *self._send_args(),
-                *self._compression_args(),
-                *self._exclude_args(),
-                "--from0",
-                f"--files-from={list_file.name}",
-                "--stats",
-                "--",
-                source,
-                remote,
-            ]
-            proc = _run(argv, timeout=None)
+        except BaseException:
+            list_path.unlink(missing_ok=True)
+            raise
+
+        argv = [
+            self.binary,
+            *self._common_args(),
+            "-t",
+            "--no-dirs",
+            "--mkpath",
+            f"--partial-dir={self._partial_dir()}",
+            *self._send_args(),
+            *self._compression_args(),
+            *self._exclude_args(),
+            "--from0",
+            f"--files-from={list_path}",
+            "--stats",
+        ]
+        if dry_run:
+            argv.append("--dry-run")
+        if update is not None:
+            argv += ["--info=progress2,name0", "--outbuf=N"]
+        if bwlimit > 0:
+            argv.append(f"--bwlimit={bwlimit}")
+        argv += ["--", source, remote]
+        return argv, list_path
+
+    def send_files(
+        self,
+        root: Path,
+        paths: Sequence[str],
+        destination: str,
+        *,
+        bwlimit: int = 0,
+        update: Callable[[int | None], None] | None = None,
+    ) -> TransferStats:
+        """Upload *paths* under *root* and return rsync's transfer statistics."""
+        self._guard_sync()
+        paths = list(paths)
+        if not paths:
+            return TransferStats()
+        argv, list_path = self._file_batch(
+            root, paths, destination, dry_run=False, bwlimit=bwlimit, update=update
+        )
+        try:
+            proc = self._live(argv, update)
             self._require_ok("rsync upload", proc)
             return _transfer_stats("rsync upload", proc)
         finally:
-            Path(list_file.name).unlink(missing_ok=True)
+            list_path.unlink(missing_ok=True)
 
-    def send_snapshot(self, path: Path, destination: str) -> TransferStats:
+    def plan_files(
+        self, root: Path, paths: Sequence[str], destination: str
+    ) -> TransferStats:
+        """Return what ``send_files`` would transfer without touching the remote."""
+        self._guard_sync()
+        paths = list(paths)
+        if not paths:
+            return TransferStats()
+        argv, list_path = self._file_batch(
+            root, paths, destination, dry_run=True, bwlimit=0, update=None
+        )
+        try:
+            proc = _run(argv, timeout=_CHECK_TIMEOUT)
+            self._require_ok("rsync plan", proc)
+            return _transfer_stats("rsync plan", proc)
+        finally:
+            list_path.unlink(missing_ok=True)
+
+    def send_snapshot(
+        self,
+        path: Path,
+        destination: str,
+        *,
+        bwlimit: int = 0,
+        update: Callable[[int | None], None] | None = None,
+    ) -> TransferStats:
         """Upload one snapshot and return rsync's transfer statistics."""
         self._guard_sync()
         if not isinstance(destination, str) or not destination:
@@ -473,13 +556,50 @@ class _Transfer:
             "--block-size=4096",
             "--ignore-times",
             "--stats",
-            "--",
-            os.fspath(path),
-            remote,
         ]
-        proc = _run(argv, timeout=None)
+        if update is not None:
+            argv += ["--info=progress2,name0", "--outbuf=N"]
+        if bwlimit > 0:
+            argv.append(f"--bwlimit={bwlimit}")
+        argv += ["--", os.fspath(path), remote]
+        proc = self._live(argv, update)
         self._require_ok("rsync snapshot upload", proc)
         return _transfer_stats("rsync snapshot upload", proc)
+
+    def inventory(self, agent: str) -> tuple[int, int]:
+        """Count remote regular files and their logical bytes under *agent*.
+
+        Read-only dry-run pull into a private empty directory; only the agent
+        subtree is included after the safety excludes.
+        """
+        if not isinstance(agent, str) or _IDENTIFIER.fullmatch(agent) is None:
+            raise TransportError("agent name contains unsafe characters")
+        remote = self._remote("", directory=True)
+        rules = [
+            *self._exclude_args(),
+            f"--include=/{agent}/***",
+            "--exclude=*",
+        ]
+        with tempfile.TemporaryDirectory(prefix="agentsview-inventory-") as staging:
+            argv = [
+                self.binary,
+                *self._common_args(),
+                "--dry-run",
+                "-r",
+                "--stats",
+                *rules,
+                "--",
+                remote,
+                staging + os.sep,
+            ]
+            proc = _run(argv, timeout=_CHECK_TIMEOUT)
+            self._require_ok("rsync inventory", proc)
+            stats = _transfer_stats("rsync inventory", proc)
+        if stats.transferred_files and stats.transfer_size_bytes is None:
+            raise TransportError(
+                "rsync inventory did not report a total transferred file size"
+            )
+        return stats.transferred_files, stats.transfer_size_bytes or 0
 
 
 class Rsync(_Transfer):

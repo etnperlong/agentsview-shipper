@@ -18,6 +18,7 @@ from .config import (
     read_setup_config,
     save_setup_config,
 )
+from .progress import format_size as _size
 from .schedule import generate_schedule
 from .sources import antigravity_db, db_signature, scan
 from .state import SyncBusy, read_state
@@ -69,6 +70,12 @@ def _parser() -> argparse.ArgumentParser:
     sync.add_argument("--force", action="store_true", help="Resend eligible unchanged databases")
     sync.add_argument("--verbose", action="store_true", help="Enable debug logging")
     sync.add_argument("--json", action="store_true", help="Print a JSON summary")
+    sync.add_argument("--bwlimit", type=_bwlimit, metavar="KIB_PER_SEC",
+                      help="Limit upload bandwidth in KiB/s (0 = unlimited; overrides config)")
+    sync.add_argument("--no-progress", action="store_true",
+                      help="Skip live progress, remote inventory and transfer estimates")
+    sync.add_argument("--inventory-via-ssh", action="store_true",
+                      help="Use configured ssh_host and ssh_path for remote inventory only")
     commands.add_parser("status", help="Show the most recent successful run per agent")
     schedule = commands.add_parser("schedule", help="Generate scheduler templates without installing them")
     schedule.add_argument("--output-dir", type=Path, metavar="DIR", help="Template output directory")
@@ -78,11 +85,14 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _size(size: int) -> str:
-    for divisor, unit in ((1 << 30, "GiB"), (1 << 20, "MiB"), (1 << 10, "KiB")):
-        if size >= divisor:
-            return f"{size / divisor:.2f} {unit}"
-    return f"{size} B"
+def _bwlimit(value: str) -> int:
+    try:
+        limit = int(value)
+        if limit >= 0:
+            return limit
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("expected a nonnegative KiB/s limit")
 
 
 def _check_endpoint(cfg: Config) -> None:
@@ -366,11 +376,16 @@ def main(argv: list[str] | None = None) -> int:
                 except ValueError as exc:
                     parser.error(str(exc))
                 report = sync_agents(cfg, agents, mode=args.mode, days=args.window_days or cfg.window_days,
-                                     dry_run=args.dry_run, force=args.force, verbose=args.verbose)
+                                     dry_run=args.dry_run, force=args.force, verbose=args.verbose,
+                                     bwlimit=args.bwlimit, progress=None if args.no_progress else sys.stderr,
+                                     inventory_via_ssh=args.inventory_via_ssh)
                 _report(report, args_json)
                 if report.get("offline"):
                     return 75
                 return int(any(item["status"] == "error" for item in report["agents"].values()))
+    except KeyboardInterrupt:
+        _report({"status": "interrupted", "message": "Sync interrupted."}, args_json)
+        return 130
     except SyncBusy as exc:
         _report({"status": "busy", "message": str(exc)}, args_json)
     except (OSError, ValueError, sqlite3.Error, TransportError) as exc:

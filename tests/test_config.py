@@ -76,6 +76,7 @@ def test_defaults_for_missing_file(tmp_path, isolated_env):
     assert cfg.rsync_user == "agentsview-rsync"
     assert cfg.rsync_bin == "rsync"
     assert cfg.window_days == 30
+    assert cfg.bwlimit_kib == 0
 
     state = isolated_env / ".local" / "state" / "agentsview-shipper"
     config_dir = isolated_env / ".config" / "agentsview-shipper"
@@ -109,6 +110,7 @@ rsync_user = "shipper"
 rsync_module = "mod-1"
 rsync_bin = "/usr/bin/rsync"
 window_days = 7
+bwlimit_kib = 8192
 password_file = "secret.pass"
 state_dir = "state"
 omp = "data/omp"
@@ -129,6 +131,7 @@ antigravity = "antigravity"
     assert cfg.rsync_module == "mod-1"
     assert cfg.rsync_bin == "/usr/bin/rsync"
     assert cfg.window_days == 7
+    assert cfg.bwlimit_kib == 8192
     assert cfg.password_file == base / "secret.pass"
     assert cfg.state_dir == base / "state"
     assert cfg.omp == base / "data" / "omp"
@@ -322,6 +325,9 @@ def test_invalid_opencode_probe_output_falls_back_on_init(
         ("window_days", True, "window_days"),
         ("window_days", "30", "window_days"),
         ("window_days", 1.5, "window_days"),
+        ("bwlimit_kib", -1, "bwlimit_kib"),
+        ("bwlimit_kib", False, "bwlimit_kib"),
+        ("bwlimit_kib", "100", "bwlimit_kib"),
         ("omp", 5, "omp"),
         ("opencode_db", "", "opencode_db"),
         ("state_dir", "", "state_dir"),
@@ -433,6 +439,7 @@ SHARED_TEMPLATE_KEYS = (
     "machine_name",
     "rsync_bin",
     "window_days",
+    "bwlimit_kib",
     "state_dir",
     "omp",
     "claude",

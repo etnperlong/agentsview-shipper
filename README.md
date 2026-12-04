@@ -66,6 +66,18 @@ agentsview-shipper status
 agentsview-shipper schedule                   # generates templates; prints install commands
 ```
 
+Live sync prints local candidates and, when read access allows, the receiver's regular-file count and logical size for the same agent. The default Tailscale rsyncd recipe is write-only: remote inventory is shown as unavailable and uploads still work. Do not enable downloads just to display inventory.
+
+For counts without enabling rsyncd downloads, set `ssh_host` and `ssh_path` in TOML to an SSH account and the **same per-machine archive**, then pass `--inventory-via-ssh`. The SSH account only needs read access to the archive. Uploads continue over the selected transport.
+
+With `--json`, an attempted inventory yields `remote_files` and `remote_bytes` (both `null` when unavailable). A local `sync --dry-run` does not request inventory or invoke rsync.
+
+Before sending a file batch, rsync estimates which files are missing or changed on the receiver. Progress shows logical bytes processed versus that estimate, average rate, and ETA, not actual network bytes; compression and delta reuse can make the wire total much smaller. SQLite uses the size of its prepared snapshot. A terminal redraws one line; redirected output gets periodic progress-bar lines. Progress goes to stderr and the rotating log; JSON on stdout remains parseable.
+
+Use `--no-progress` to skip the extra remote inventory and transfer-estimate passes and print only the final report.
+
+Limit upload bandwidth with `agentsview-shipper sync --agent omp --mode backfill --bwlimit 4096` (4 MiB/s). Set `bwlimit_kib = 4096` in TOML for scheduled and manual runs. The CLI overrides the config; `--bwlimit 0` disables the limit for that run. The limit applies to rsync's transfer stream, not Tailscale or SSH framing.
+
 For a live `sync --json`, each completed agent reports `literal_data_bytes` (rsync's uncompressed, unmatched file data) and `total_bytes_sent` (bytes sent by the rsync client, including transfer protocol overhead). Each counter sums that agent's file batches and snapshots, excluding the connectivity probe. A missing rsync counter is `null`, not zero. Dry-runs and skipped agents omit both fields; `bytes` remains the candidate size estimate.
 
 Incremental selects regular files modified in the last 30 days (`window_days` / `--window-days`). A resumed session becomes eligible again when its mtime changes. Keep the window **shorter** than the center's 90-day retention. Backfill ignores age and intentionally restores old source files; run it manually only. OpenCode's database is independent of the window. Use `--force` to send an unchanged database after resetting the receiver or restoring from an older backup. Scheduled jobs run incremental every 30 minutes and do not overlap. On Linux, a user manager that does not stay active after logout needs lingering if sync must continue while logged out. On macOS, the LaunchAgent runs in a logged-in session and calendar events during sleep are coalesced on wake.

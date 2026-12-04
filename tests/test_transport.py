@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -282,6 +283,8 @@ class RsyncTests(unittest.TestCase):
             self.assertEqual(kwargs["env"]["KEEP_ME"], "yes")
             self.assertEqual(kwargs["env"]["LC_ALL"], "C")
             self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+            self.assertFalse(any(arg.startswith("--bwlimit") for arg in argv))
+            self.assertFalse(any(arg.startswith("--info=") or arg == "--outbuf=N" for arg in argv))
             for unsafe in ("--delete", "--inplace", "--append", "-a", "-l", "-L", "--devices", "--specials"):
                 self.assertNotIn(unsafe, argv)
             list_arg = next(arg for arg in argv if arg.startswith("--files-from="))
@@ -400,6 +403,183 @@ class RsyncTests(unittest.TestCase):
                         self.make().send_snapshot(path, destination)
                     run.assert_not_called()
 
+    def test_send_files_applies_positive_bwlimit_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a").write_text("a")
+            runner = Runner(stdout=(
+                b"Number of regular files transferred: 1\n"
+                b"Total transferred file size: 4 bytes\n"
+            ))
+            with patch("agentsview_shipper.transport.subprocess.run", runner):
+                stats = self.make().send_files(root, ["a"], "data", bwlimit=2048)
+                self.make().send_files(root, ["a"], "data", bwlimit=0)
+            self.assertEqual(stats, TransferStats(1, None, None, 4))
+            self.assertIn("--bwlimit=2048", runner.calls[0][0])
+            self.assertNotIn("--bwlimit=0", runner.calls[1][0])
+            self.assertFalse(any(arg.startswith("--info=") for arg in runner.calls[0][0]))
+
+    def test_send_files_progress_callback_uses_progress_runner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a").write_text("a")
+            module = types.ModuleType("agentsview_shipper.progress")
+            seen = []
+
+            def run_with_progress(argv, env, update):
+                seen.append((list(argv), env))
+                update(4)
+                return completed(stdout=(
+                    b"Number of regular files transferred: 1\n"
+                    b"Total transferred file size: 4 bytes\n"
+                ))
+
+            module.run_with_progress = run_with_progress
+            updates = []
+            with patch.dict(sys.modules, {"agentsview_shipper.progress": module}):
+                with patch("agentsview_shipper.transport.subprocess.run") as direct:
+                    stats = self.make().send_files(
+                        root, ["a"], "data", update=updates.append
+                    )
+            direct.assert_not_called()
+            self.assertEqual(stats, TransferStats(1, None, None, 4))
+            self.assertEqual(updates, [4])
+            argv, env = seen[0]
+            self.assertIn("--info=progress2,name0", argv)
+            self.assertIn("--outbuf=N", argv)
+            self.assertIn("--stats", argv)
+            self.assertFalse(any(key.startswith("RSYNC_") for key in env))
+            self.assertEqual(env["LC_ALL"], "C")
+
+    def test_plan_files_is_a_shared_filter_dry_run_with_logical_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sub").mkdir()
+            (root / "a.sqlite").write_text("a")
+            (root / "sub" / "b.jsonl").write_text("b")
+            runner = Runner(stdout=(
+                b"Number of regular files transferred: 2\n"
+                b"Total transferred file size: 42,000 bytes\n"
+            ))
+            with patch("agentsview_shipper.transport.subprocess.run", runner):
+                stats = self.make().plan_files(
+                    root, ["a.sqlite", "sub/b.jsonl"], "data/agent"
+                )
+            self.assertEqual(stats, TransferStats(2, None, None, 42_000))
+            argv, kwargs = runner.calls[0]
+            self.assertIn("--dry-run", argv)
+            self.assertIn("--stats", argv)
+            self.assertIn("--mkpath", argv)
+            self.assertIn("--no-dirs", argv)
+            self.assertIn("--from0", argv)
+            self.assertIn("--partial-dir=/.agentsview-partial", argv)
+            for pattern in EXCLUDES:
+                self.assertIn(f"--exclude={pattern}", argv)
+            self.assertNotIn("--info=progress2,name0", argv)
+            self.assertFalse(any(arg.startswith("--bwlimit") for arg in argv))
+            self.assertEqual(
+                argv[-2:],
+                [f"{root}/", "rsync://agentsview-rsync@100.127.255.242/machine/data/agent/"],
+            )
+            self.assertEqual(runner.files_from, b"a.sqlite\x00sub/b.jsonl\x00")
+            self.assertEqual(kwargs["timeout"], 60.0)
+            list_arg = next(arg for arg in argv if arg.startswith("--files-from="))
+            self.assertFalse(Path(list_arg.split("=", 1)[1]).exists())
+
+    def test_plan_files_empty_list_is_a_no_op(self):
+        with patch("agentsview_shipper.transport.subprocess.run") as run:
+            self.assertEqual(
+                self.make().plan_files(Path("/tmp"), [], "data"), TransferStats()
+            )
+        run.assert_not_called()
+
+    def test_inventory_pulls_only_the_agent_subtree_without_writes(self):
+        runner = Runner(stdout=(
+            b"Number of regular files transferred: 3\n"
+            b"Total transferred file size: 9,000 bytes\n"
+        ))
+        with patch("agentsview_shipper.transport.subprocess.run", runner):
+            self.assertEqual(self.make().inventory("codex"), (3, 9_000))
+        argv, kwargs = runner.calls[0]
+        self.assertIn("--dry-run", argv)
+        self.assertIn("-r", argv)
+        self.assertIn("--stats", argv)
+        self.assertLess(argv.index("--include=/codex/***"), argv.index("--exclude=*"))
+        for pattern in EXCLUDES:
+            self.assertLess(argv.index(f"--exclude={pattern}"), argv.index("--include=/codex/***"))
+        self.assertNotIn("--mkpath", argv)
+        self.assertNotIn("--from0", argv)
+        self.assertFalse(any(arg.startswith("--files-from=") for arg in argv))
+        self.assertFalse(any(arg.startswith("--partial-dir=") for arg in argv))
+        self.assertEqual(argv[-2], "rsync://agentsview-rsync@100.127.255.242/machine/")
+        self.assertTrue(argv[-1].endswith(os.sep))
+        self.assertEqual(kwargs["timeout"], 60.0)
+        self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+
+    def test_inventory_missing_agent_directory_counts_zero(self):
+        runner = Runner(stdout=(
+            b"Number of regular files transferred: 0\n"
+            b"Total transferred file size: 0 bytes\n"
+        ))
+        with patch("agentsview_shipper.transport.subprocess.run", runner):
+            self.assertEqual(self.make().inventory("claude"), (0, 0))
+
+    def test_inventory_missing_size_with_files_is_a_transport_error(self):
+        runner = Runner(stdout=b"Number of regular files transferred: 2\n")
+        with patch("agentsview_shipper.transport.subprocess.run", runner):
+            with self.assertRaises(TransportError) as caught:
+                self.make().inventory("codex")
+        self.assertIn("transferred file size", str(caught.exception))
+
+    def test_inventory_rejects_unsafe_agent_names_before_any_run(self):
+        for agent in ("", "../codex", "codex/sessions", "a b", "-codex"):
+            with self.subTest(agent=agent), patch(
+                "agentsview_shipper.transport.subprocess.run"
+            ) as run:
+                with self.assertRaises(TransportError):
+                    self.make().inventory(agent)
+                run.assert_not_called()
+
+    def test_write_only_daemon_inventory_is_a_safe_transport_error(self):
+        server = b"@ERROR: module is write only\nrsync error: some error (code 5)\n"
+        with patch(
+            "agentsview_shipper.transport.subprocess.run",
+            return_value=completed(returncode=5, stderr=server),
+        ):
+            with self.assertRaises(TransportError) as caught:
+                self.make().inventory("codex")
+        self.assertIn("write-only", str(caught.exception))
+        self.assertNotIn("module is write only", str(caught.exception))
+        self.assertFalse(caught.exception.offline)
+
+    def test_send_snapshot_bwlimit_and_progress_are_live_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "db"
+            path.write_text("x")
+            runner = Runner(stdout=b"Number of regular files transferred: 1\n")
+            with patch("agentsview_shipper.transport.subprocess.run", runner):
+                self.make().send_snapshot(path, "snap/db", bwlimit=512)
+            argv = runner.calls[0][0]
+            self.assertIn("--bwlimit=512", argv)
+            self.assertNotIn("--info=progress2,name0", argv)
+            module = types.ModuleType("agentsview_shipper.progress")
+            seen = []
+
+            def run_with_progress(argv, env, update):
+                seen.append(list(argv))
+                return completed(stdout=b"Number of regular files transferred: 1\n")
+
+            module.run_with_progress = run_with_progress
+            with patch.dict(sys.modules, {"agentsview_shipper.progress": module}):
+                with patch("agentsview_shipper.transport.subprocess.run") as direct:
+                    self.make().send_snapshot(
+                        path, "snap/db", bwlimit=512, update=lambda _: None
+                    )
+            direct.assert_not_called()
+            self.assertIn("--info=progress2,name0", seen[0])
+            self.assertIn("--outbuf=N", seen[0])
+            self.assertIn("--bwlimit=512", seen[0])
+
     def test_missing_stats_is_a_transport_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "db"
@@ -508,6 +688,24 @@ class SshRsyncTests(unittest.TestCase):
                 argv[-2:],
                 [str(path), "[fd7a:115c:a1e0:ffff::feed:3]:/srv/archive/opencode/db"],
             )
+
+    def test_inventory_uses_ssh_root_and_read_only_pull(self):
+        runner = Runner(stdout=(
+            b"Number of regular files transferred: 1\n"
+            b"Total transferred file size: 7 bytes\n"
+        ))
+        with patch("agentsview_shipper.transport.subprocess.run", runner):
+            self.assertEqual(self.make().inventory("codex"), (1, 7))
+        argv = runner.calls[0][0]
+        self.assertEqual(argv[-2], "archive-fixture:/srv/agentsview/")
+        self.assertIn("--include=/codex/***", argv)
+        self.assertIn("--exclude=*", argv)
+        self.assertIn("--dry-run", argv)
+        self.assertIn("-r", argv)
+        self.assertFalse(any(arg in argv for arg in ("--perms", "--mkpath", "--from0")))
+        self.assertFalse(any(arg.startswith("--partial-dir=") for arg in argv))
+        rsh = next(arg for arg in argv if arg.startswith("--rsh="))
+        self.assertIn("-oBatchMode=yes", rsh)
 
     def test_constructor_validates_host_and_absolute_safe_path(self):
         for host in ("", " -oProxyCommand=x", "host:22", "user@host", "http://host", "fe80::1%eth0", "bad_host"):

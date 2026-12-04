@@ -39,6 +39,7 @@ class Config:
     rsync_module: str
     rsync_bin: str
     window_days: int
+    bwlimit_kib: int
     password_file: Path
     state_dir: Path
     omp: Path
@@ -420,6 +421,7 @@ def _defaults(*, probe_opencode: bool) -> dict[str, object]:
         "rsync_module": machine,
         "rsync_bin": "rsync",
         "window_days": DEFAULT_WINDOW_DAYS,
+        "bwlimit_kib": 0,
         "password_file": config_dir / "rsync.pass",
         "state_dir": state_dir,
         "omp": omp,
@@ -471,6 +473,10 @@ def _apply_setting(
         values[key] = _rsync_bin(key, value)
     elif key == "window_days":
         values[key] = _window_days(value)
+    elif key == "bwlimit_kib":
+        if type(value) is not int or value < 0:
+            raise ValueError("config key 'bwlimit_kib' must be a nonnegative integer")
+        values[key] = value
     else:  # pragma: no cover - CONFIG_KEYS and the branches above are in sync
         raise AssertionError(key)
 
@@ -670,6 +676,9 @@ def _render_template(values: dict[str, object], *, full: bool = False) -> str:
         "",
         "# Ship sessions active within this many days.",
         f"window_days = {int(values['window_days'])}",
+        "",
+        "# Upload limit per rsync process in KiB/s (0 means unlimited).",
+        f"bwlimit_kib = {int(values['bwlimit_kib'])}",
         "",
         "# Local state directory for locks and snapshots.",
         f"state_dir = {_toml_string(str(values['state_dir']))}",

@@ -9,7 +9,7 @@ import pytest
 
 from agentsview_shipper.cli import main
 from agentsview_shipper.config import load_config
-from agentsview_shipper.transport import Rsync, probe_rsync
+from agentsview_shipper.transport import Rsync, TransportError, probe_rsync
 
 
 def test_real_daemon_receives_nested_files_and_never_removes_old_ones(tmp_path, monkeypatch, capsys):
@@ -89,16 +89,30 @@ secrets file = {secrets}
             password = load_config(shipper_config).password_file
             remote = LoopbackRsync(caps, binary, "100.127.255.240", "fixture", "machine", password)
             assert list(module.iterdir()) == [partials]
-            sent = remote.send_files(src, [f"year/{path.name}"], "codex/sessions")
+            planned = remote.plan_files(src, [f"year/{path.name}"], "codex/sessions")
+            assert planned.transferred_files == 1
+            assert planned.transfer_size_bytes == path.stat().st_size
+            assert list(module.iterdir()) == [partials]
+            updates = []
+            sent = remote.send_files(src, [f"year/{path.name}"], "codex/sessions", bwlimit=512, update=updates.append)
+            assert path.stat().st_size in updates
             assert sent.transferred_files == 1
             assert sent.literal_data_bytes == path.stat().st_size
             assert sent.total_bytes_sent > 0
             copied = module / "codex/sessions/year" / path.name
             assert copied.read_bytes() == path.read_bytes()
+            with pytest.raises(TransportError) as denied:
+                remote.inventory("codex")
+            assert "write-only" in str(denied.value)
+            assert denied.value.offline is False
+            assert "@ERROR" not in str(denied.value)
             unchanged = remote.send_files(src, [f"year/{path.name}"], "codex/sessions")
             assert unchanged.transferred_files == 0
             assert unchanged.literal_data_bytes == 0
             assert unchanged.total_bytes_sent > 0
+            replanned = remote.plan_files(src, [f"year/{path.name}"], "codex/sessions")
+            assert replanned.transferred_files == 0
+            assert replanned.transfer_size_bytes == 0
             path.unlink()
             other = src / "new.jsonl"
             other.write_text("new fixture\n")

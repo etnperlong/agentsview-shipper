@@ -5,11 +5,14 @@ import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TextIO
 
 from .config import Config, check_password_file
+from .progress import ProgressBar, format_size
 from .sources import (
     File,
     antigravity_db,
@@ -164,29 +167,75 @@ def sync_log(directory: Path, verbose: bool):
         handler.close()
 
 
-def send_plan(cfg: Config, remote: Rsync | SshRsync, plan: Plan) -> TransferStats:
+def _phase(stream: TextIO | None, logger: logging.Logger, message: str) -> None:
+    logger.info(message)
+    if stream is not None:
+        print(message, file=stream, flush=True)
+
+
+def _upload(send, *, bwlimit, stream, logger, label, total):
+    if stream is None:
+        return send(bwlimit=bwlimit)
+    bar = ProgressBar(stream, label, total, log=logger.info)
+    bar(None)
+    try:
+        stats = send(bwlimit=bwlimit, update=bar)
+        if stats.transfer_size_bytes is not None:
+            bar.total_bytes = stats.transfer_size_bytes
+        bar.finish(stats.transfer_size_bytes)
+        return stats
+    finally:
+        bar.close()
+
+
+def send_plan(
+    cfg: Config, remote: Rsync | SshRsync, plan: Plan, *, agent: str,
+    bwlimit: int, progress: TextIO | None, logger: logging.Logger,
+) -> TransferStats:
     sent = TransferStats()
     for batch in plan.batches:
-        sent.add(remote.send_files(batch.root, [file.relative for file in batch.files], batch.destination))
-    for snapshot in plan.snapshots:
+        paths = [file.relative for file in batch.files]
+        planned = None
+        if progress is not None:
+            _phase(progress, logger, f"{batch.destination}: comparing candidates with the receiver...")
+            try:
+                planned = remote.plan_files(batch.root, paths, batch.destination)
+            except (TransportError, OSError) as exc:
+                _phase(progress, logger, f"{batch.destination}: transfer estimate unavailable ({exc})")
+            if planned is not None and planned.transfer_size_bytes is not None:
+                _phase(progress, logger, f"{batch.destination}: {planned.transferred_files:,} file(s), "
+                       f"{format_size(planned.transfer_size_bytes)} planned for transfer")
+        sent.add(_upload(
+            partial(remote.send_files, batch.root, paths, batch.destination),
+            bwlimit=bwlimit, stream=progress, logger=logger, label=f"{batch.destination} upload (logical)",
+            total=planned.transfer_size_bytes if planned is not None else None,
+        ))
+    for index, snapshot in enumerate(plan.snapshots, 1):
+        label = f"{agent} snapshot {index}/{len(plan.snapshots)}"
+        _phase(progress, logger, f"{label}: preparing SQLite snapshot...")
         with TemporaryDirectory(prefix="snapshot-", dir=cfg.state_dir) as staging:
             staged = Path(staging) / snapshot.source.name
             sqlite_snapshot(snapshot.source, staged)
             os.utime(staged, ns=(snapshot.mtime_ns, snapshot.mtime_ns))
-            sent.add(remote.send_snapshot(staged, snapshot.destination))
+            sent.add(_upload(
+                partial(remote.send_snapshot, staged, snapshot.destination), bwlimit=bwlimit,
+                stream=progress, logger=logger, label=f"{label} upload (logical)",
+                total=staged.stat().st_size if progress is not None else None,
+            ))
     return sent
 
 
 def sync_agents(
     cfg: Config, agents: tuple[str, ...], *, mode: str, days: int, dry_run: bool,
-    force: bool, verbose: bool,
+    force: bool, verbose: bool, bwlimit: int | None = None, progress: TextIO | None = None,
+    inventory_via_ssh: bool = False,
 ) -> dict:
     cutoff = time.time_ns() - days * DAY_NS if mode == "incremental" else None
     report: dict = {"mode": mode, "window_days": days, "dry_run": dry_run, "agents": {}}
     with nullcontext() if dry_run else sync_lock(cfg.state_dir):
         state = read_state(cfg.state_dir)
         if dry_run:
-            _run(cfg, agents, cutoff, state, dry_run, force, report, None)
+            _run(cfg, agents, cutoff, state, dry_run, force, report, None, 0, None, False)
         else:
             with sync_log(cfg.state_dir, verbose) as logger:
                 try:
@@ -197,16 +246,20 @@ def sync_agents(
                         if not cfg.central_ts_host:
                             raise ValueError("Set central_ts_host in config.toml before syncing.")
                         check_password_file(cfg.password_file)
-                    _run(cfg, agents, cutoff, state, dry_run, force, report, logger)
+                    limit = cfg.bwlimit_kib if bwlimit is None else bwlimit
+                    if progress is not None and inventory_via_ssh and not (cfg.ssh_host and cfg.ssh_path):
+                        raise ValueError("Set ssh_host and ssh_path for --inventory-via-ssh.")
+                    _run(cfg, agents, cutoff, state, dry_run, force, report, logger, limit, progress, inventory_via_ssh)
                 except (TransportError, ValueError, OSError) as exc:
                     logger.warning("%s", exc)
                     raise
     return report
 
 
-def _run(cfg, agents, cutoff, state, dry_run, force, report, logger):
+def _run(cfg, agents, cutoff, state, dry_run, force, report, logger, bwlimit, progress, inventory_via_ssh):
     target = target_key(cfg)
     remote = None
+    inventory = None
     offline = None
     for agent in agents:
         started = time.monotonic()
@@ -219,6 +272,8 @@ def _run(cfg, agents, cutoff, state, dry_run, force, report, logger):
             result.update(plan.summary())
             if not dry_run:
                 result.pop("samples")
+                _phase(progress, logger, f"{agent}: local {result['files']:,} candidate file(s), "
+                       f"{format_size(result['bytes'])}")
             if not plan.available:
                 result["status"] = "missing"
             elif not result["files"]:
@@ -229,6 +284,7 @@ def _run(cfg, agents, cutoff, state, dry_run, force, report, logger):
                 if offline is not None:
                     raise offline
                 if remote is None:
+                    _phase(progress, logger, f"{agent}: connecting to the receiver...")
                     caps = probe_rsync(cfg.rsync_bin)
                     logger.debug(
                         "rsync capabilities: compression=%s checksum=%s",
@@ -237,8 +293,22 @@ def _run(cfg, agents, cutoff, state, dry_run, force, report, logger):
                     candidate = make_remote(cfg, caps)
                     candidate.check()
                     remote = candidate
-                sent = send_plan(cfg, remote, plan)
-                result.update(asdict(sent))
+                    inventory = (SshRsync(caps, cfg.rsync_bin, cfg.ssh_host, cfg.ssh_path)
+                                 if progress is not None and inventory_via_ssh and cfg.transport == "tailscale"
+                                 else remote)
+                if progress is not None:
+                    result.update(remote_files=None, remote_bytes=None)
+                    try:
+                        files, size = inventory.inventory(agent)
+                    except (TransportError, OSError) as exc:
+                        _phase(progress, logger, f"{agent}: remote inventory unavailable ({exc})")
+                    else:
+                        result.update(remote_files=files, remote_bytes=size)
+                        _phase(progress, logger, f"{agent}: remote {files:,} file(s), {format_size(size)}")
+                sent = send_plan(cfg, remote, plan, agent=agent, bwlimit=bwlimit, progress=progress, logger=logger)
+                stats = asdict(sent)
+                stats.pop("transfer_size_bytes")
+                result.update(stats)
                 entry = dict(previous, target=target, last_success=datetime.now(UTC).isoformat(),
                              files=sent.transferred_files, duration_seconds=round(time.monotonic() - started, 3))
                 if plan.open_signature is not None:

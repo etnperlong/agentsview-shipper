@@ -179,6 +179,10 @@ def test_real_ssh_receives_files_and_snapshot_with_group_readable_modes(
     source.write_text("fixture\n")
     os.utime(source, (1_700_000_000, 1_700_000_000))
 
+    planned = remote.plan_files(src, [f"year/{name}"], "codex/sessions")
+    assert planned.transferred_files == 1
+    assert planned.transfer_size_bytes == source.stat().st_size
+    assert list(archive.iterdir()) == []
     sent = remote.send_files(src, [f"year/{name}"], "codex/sessions")
     assert sent.transferred_files == 1
     assert sent.literal_data_bytes == source.stat().st_size
@@ -197,11 +201,16 @@ def test_real_ssh_receives_files_and_snapshot_with_group_readable_modes(
     ):
         assert directory.stat().st_gid == root_mode.st_gid
         assert directory.stat().st_mode & stat.S_ISGID
+    assert remote.inventory("codex") == (1, source.stat().st_size)
+    assert remote.inventory("claude") == (0, 0)
     assert not (archive / ".agentsview-partial").exists()
 
     unchanged = remote.send_files(src, [f"year/{name}"], "codex/sessions")
     assert unchanged.transferred_files == 0
     assert unchanged.literal_data_bytes == 0
+    replanned = remote.plan_files(src, [f"year/{name}"], "codex/sessions")
+    assert replanned.transferred_files == 0
+    assert replanned.transfer_size_bytes == 0
 
     snapshot = tmp_path / "opencode.db"
     snapshot.write_bytes(b"synthetic snapshot" * 4096)
