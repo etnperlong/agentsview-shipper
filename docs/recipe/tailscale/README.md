@@ -8,6 +8,12 @@ Install Tailscale and a recent rsync, then adapt [`rsyncd.conf.example`](rsyncd.
 
 Use a separate module, secret, and non-public archive directory per machine. The daemon must be able to chroot and then drop to the configured transfer UID/GID. Pre-create the archive and module directory (module mode `0750` is suitable) and the module's `.agentsview-partial` directory (mode `0700`, same owner). Keep partials on the same filesystem as the published files and exclude them from cold backups. Give AgentsView the archive-reader GID and mount the archive read-only.
 
+The example sets `read only = no` and `write only = no` **inside the machine's module**. This lets the shipper count remote files and their sizes over rsyncd without SSH. It also lets an authorized client download session contents, not just metadata. Enable this only for trusted clients; keep each module's `hosts allow`, `auth users`, password, and directory isolation. Keep the existing `refuse options`: allowing reads and writes does not require allowing deletions or in-place updates.
+
+Keep `list = no`. It hides module names from an rsync server-root listing, but does not block authorized access to a known module or listing that module's files. The shipper already knows the module from `rsync_module`.
+
+To migrate an existing write-only setup, set both permissions inside the selected module, leaving other modules unchanged. A standalone rsync daemon reads its module configuration on the next connection; no restart is needed for this change. See the [rsyncd.conf manual](https://download.samba.org/pub/rsync/generated-files/rsyncd.conf.5.html).
+
 Create the secrets file named in the module. It must be owned by the daemon startup user (normally root), mode `0600`, with one `agentsview-rsync:<unique-password>` line. Set a distinct secret for each client; never commit it.
 
 ## 2. Configure the client
@@ -31,14 +37,25 @@ For offline or template automation, `agentsview-shipper init --transport tailsca
 set -e
 set -o noclobber                   # refuse to overwrite an existing credential
 pass_file="${XDG_CONFIG_HOME:-$HOME/.config}/agentsview-shipper/rsync.pass"
-( umask 077; : > "$pass_file" )
+umask 077
 read -rsp 'rsync password: ' password
-printf '\n%s\n' "$password" >> "$pass_file"
+printf '\n' >&2
+test -n "$password"
+printf '%s\n' "$password" > "$pass_file"
 unset password
 )
 ```
 
 Then fill in the remaining values and run `doctor` once the center is reachable.
+
+To verify read access without uploading or downloading file contents, substitute the real center address, module, and password-file path in this command:
+
+```sh
+rsync --list-only --timeout=10 --contimeout=10 --password-file="/path/to/rsync.pass" \
+  'rsync://agentsview-rsync@CENTER_TAILSCALE_IP/example-desktop/'
+```
+
+For an actual push with live progress, the shipper queries the named module for inventory automatically; omit `--inventory-via-ssh`. In `sync --json`, check `remote_files` and `remote_bytes` for an agent with upload candidates. `sync --dry-run` is local-only and cannot verify remote reads.
 
 ```sh
 agentsview-shipper doctor

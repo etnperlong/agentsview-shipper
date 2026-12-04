@@ -66,9 +66,9 @@ agentsview-shipper status
 agentsview-shipper schedule                   # generates templates; prints install commands
 ```
 
-Live sync prints local candidates and, when read access allows, the receiver's regular-file count and logical size for the same agent. The default Tailscale rsyncd recipe is write-only: remote inventory is shown as unavailable and uploads still work. Do not enable downloads just to display inventory.
+Live sync prints local candidates and, when read access allows, the receiver's regular-file count and logical size for the same agent. The [Tailscale + rsyncd recipe](docs/recipe/tailscale/README.md) uses per-machine read/write modules, so inventory works over rsyncd without SSH. Authorizing reads also allows clients to download session contents; enable it only for trusted clients.
 
-For counts without enabling rsyncd downloads, set `ssh_host` and `ssh_path` in TOML to an SSH account and the **same per-machine archive**, then pass `--inventory-via-ssh`. The SSH account only needs read access to the archive. Uploads continue over the selected transport.
+Older write-only modules still accept uploads but report remote inventory as unavailable. To keep a module write-only and get counts, set `ssh_host` and `ssh_path` in TOML to an SSH account and the **same per-machine archive**, then pass `--inventory-via-ssh`. The SSH account only needs read access to the archive. Uploads continue over rsyncd.
 
 With `--json`, an attempted inventory yields `remote_files` and `remote_bytes` (both `null` when unavailable). A local `sync --dry-run` does not request inventory or invoke rsync.
 

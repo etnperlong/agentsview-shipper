@@ -2,15 +2,16 @@
 address = <SERVER_TAILSCALE_IP>
 port = 873
 use chroot = yes
+# Hide module names from server-root enumeration; direct module access still works.
 list = no
-read only = no
-write only = yes
 strict modes = yes
 refuse options = delete* inplace append* remove-source-files links devices specials
 incoming chmod = Du=rwx,Dg=rx,Do=,Fu=rw,Fg=r,Fo=
 
 [example-desktop]
     path = /srv/agentsview-archive/example-desktop
+    read only = no
+    write only = no
     uid = 1101
     gid = 1101
     hosts allow = <CLIENT_TAILSCALE_IP>
