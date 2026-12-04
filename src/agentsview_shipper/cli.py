@@ -153,7 +153,7 @@ def _setup_fields(current: Config, draft: dict[str, object], *, existing: bool) 
     ask("rsync_bin", "rsync executable")
     ask("window_days", "Incremental window (days)")
     if _prompt("Change local source or state paths? (y/N)", "n").lower() in {"y", "yes"}:
-        for name in ("omp", "claude", "codex_sessions", "codex_archived", "opencode_db",
+        for name in ("omp", "pi", "claude", "codex_sessions", "codex_archived", "opencode_db",
                      "opencode_storage", "antigravity", "state_dir"):
             ask(name, name)
 

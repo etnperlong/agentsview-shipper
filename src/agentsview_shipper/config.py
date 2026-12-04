@@ -44,6 +44,7 @@ class Config:
     password_file: Path
     state_dir: Path
     omp: Path
+    pi: Path
     claude: Path
     codex_sessions: Path
     codex_archived: Path
@@ -58,6 +59,7 @@ _PATH_KEYS = {
     "password_file",
     "state_dir",
     "omp",
+    "pi",
     "claude",
     "codex_sessions",
     "codex_archived",
@@ -265,6 +267,7 @@ def init_config(path: Path, *, transport: str = "ssh") -> Config:
         os.chmod(path.parent, 0o700)
     values = _defaults(probe_opencode=True)
     values["transport"] = transport
+    _finalize(values, set(values))  # reject invalid roots before publishing
     content = _render_template(values)
 
     try:
@@ -390,8 +393,8 @@ def _defaults(*, probe_opencode: bool) -> dict[str, object]:
     state_dir = _xdg_dir("XDG_STATE_HOME", "~/.local/state") / APP_NAME
     machine = _normalized_hostname()
 
-    omp_env = _env_path("PI_CODING_AGENT_DIR")
-    omp = omp_env / "sessions" if omp_env is not None else home / ".omp" / "agent" / "sessions"
+    omp = home / ".omp" / "agent" / "sessions"
+    pi = home / ".pi" / "agent" / "sessions"
 
     claude_env = _env_path("CLAUDE_CONFIG_DIR")
     claude = (
@@ -427,6 +430,7 @@ def _defaults(*, probe_opencode: bool) -> dict[str, object]:
         "password_file": config_dir / "rsync.pass",
         "state_dir": state_dir,
         "omp": omp,
+        "pi": pi,
         "claude": claude,
         "codex_sessions": codex_base / "sessions",
         "codex_archived": codex_base / "archived_sessions",
@@ -502,7 +506,7 @@ def _finalize(values: dict[str, object], present: set[str]) -> Config:
 
 def _check_private(cfg: Config) -> None:
     private = (cfg.password_file.resolve(), cfg.state_dir.resolve())
-    roots = (cfg.omp, cfg.claude, cfg.codex_sessions, cfg.codex_archived,
+    roots = (cfg.omp, cfg.pi, cfg.claude, cfg.codex_sessions, cfg.codex_archived,
              cfg.opencode_storage, cfg.antigravity)
     for root in roots:
         resolved = root.resolve()
@@ -510,6 +514,9 @@ def _check_private(cfg: Config) -> None:
             raise ValueError("password_file and state_dir must be outside all source roots")
     if cfg.opencode_db.resolve() == private[0]:
         raise ValueError("opencode_db cannot point to password_file")
+    pi, omp = cfg.pi.resolve(), cfg.omp.resolve()
+    if pi.is_relative_to(omp) or omp.is_relative_to(pi):
+        raise ValueError("pi and omp must be distinct, non-overlapping directories")
 
 
 def _config_values(cfg: Config) -> dict[str, object]:
@@ -694,6 +701,7 @@ def _render_template(values: dict[str, object], *, full: bool = False) -> str:
         "",
         "# Session source locations; adjust if an agent stores data elsewhere.",
         f"omp = {_toml_string(str(values['omp']))}",
+        f"pi = {_toml_string(str(values['pi']))}",
         f"claude = {_toml_string(str(values['claude']))}",
         f"codex_sessions = {_toml_string(str(values['codex_sessions']))}",
         f"codex_archived = {_toml_string(str(values['codex_archived']))}",

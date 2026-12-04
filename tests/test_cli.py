@@ -15,18 +15,25 @@ def test_cli_reads_config_and_combines_agent_options(tmp_path, capsys):
     root = tmp_path / "transcripts"
     root.mkdir()
     (root / "sample.jsonl").write_text("{}\n")
+    pi_root = tmp_path / "pi-transcripts"
+    pi_root.mkdir()
+    (pi_root / "sample.jsonl").write_text("{}\n")
     config = tmp_path / "shipper.toml"
-    config.write_text('omp = "transcripts"\nclaude = "absent"\ncodex_sessions = "absent"\n'
-                      'codex_archived = "absent"\nopencode_db = "missing.db"\nstate_dir = "state"\n')
-    assert main(["sync", "--config", str(config), "--agent", "codex,omp", "--agent", "claude",
+    config.write_text('omp = "transcripts"\npi = "pi-transcripts"\nclaude = "absent"\n'
+                      'codex_sessions = "absent"\ncodex_archived = "absent"\n'
+                      'opencode_db = "missing.db"\nstate_dir = "state"\n')
+    assert main(["sync", "--config", str(config), "--agent", "codex,omp", "--agent", "pi,claude",
                  "--dry-run", "--json", "--window-days", "1"]) == 0
     output = json.loads(capsys.readouterr().out)
     assert output["window_days"] == 1
-    assert list(output["agents"]) == ["omp", "claude", "codex"]
+    assert list(output["agents"]) == ["omp", "pi", "claude", "codex"]
     assert output["agents"]["omp"]["samples"] == ["omp/sample.jsonl"]
+    assert output["agents"]["pi"]["samples"] == ["pi/sample.jsonl"]
     assert "literal_data_bytes" not in output["agents"]["omp"]
     assert "total_bytes_sent" not in output["agents"]["omp"]
     assert output["agents"]["codex"]["status"] == "missing"
+    assert main(["status", "--config", str(config)]) == 0
+    assert "pi: no successful sync" in capsys.readouterr().out
     assert not (tmp_path / "state").exists()
 
 
@@ -49,6 +56,7 @@ def setup_probe(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENCODE_DB", str(tmp_path / "missing.db"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setattr("agentsview_shipper.cli.probe_rsync", lambda path: RsyncCapabilities(
         version="3.5.2", zstd=True, checksum="xxh3", mkpath=True, from0=True,
     ))
@@ -234,6 +242,7 @@ def test_doctor_reports_failed_auth_and_still_scans_sources(tmp_path, capsys, se
     output = capsys.readouterr().out
     assert "Connection check failed: SSH host key verification failed" in output
     assert "Local sources" in output
+    assert "pi:" in output
 
 
 def test_doctor_fails_when_endpoint_is_unconfigured(tmp_path, capsys, setup_probe):
@@ -250,7 +259,8 @@ def test_schedule_generates_templates_without_installing(tmp_path, monkeypatch, 
     exe.parent.mkdir()
     exe.touch(mode=0o700)
     config = tmp_path / "custom config.toml"
-    config.write_text('opencode_db = "missing.db"\nstate_dir = "state"\n')
+    config.write_text('omp = "absent-omp"\npi = "absent-pi"\n'
+                      'opencode_db = "missing.db"\nstate_dir = "state"\n')
     out = tmp_path / "templates"
     monkeypatch.setattr(sys, "argv", [str(exe)])
     monkeypatch.setattr("platform.system", lambda: system)
@@ -261,6 +271,7 @@ def test_schedule_generates_templates_without_installing(tmp_path, monkeypatch, 
         unit = (out / "agentsview-shipper.service").read_text()
         timer = (out / "agentsview-shipper.timer").read_text()
         assert f'"{exe}" "--config={config}" "sync" "--mode" "incremental"' in unit
+        assert "PI_CODING_AGENT" not in unit
         assert "OnActiveSec=30min" in timer
         assert "OnUnitInactiveSec=30min" in timer
         assert "TimeoutStartSec=infinity" in unit
@@ -269,6 +280,8 @@ def test_schedule_generates_templates_without_installing(tmp_path, monkeypatch, 
     else:
         plist = plistlib.loads((out / "io.agentsview.shipper.plist").read_bytes())
         assert plist["ProgramArguments"] == [str(exe), f"--config={config}", "sync", "--mode", "incremental"]
+        assert plist["EnvironmentVariables"].keys().isdisjoint(
+            {"PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"})
         assert plist["StartCalendarInterval"] == [{"Minute": 0}, {"Minute": 30}]
         assert "launchctl bootstrap" in stdout
     assert not (tmp_path / "state").exists()

@@ -160,6 +160,7 @@ def test_real_ssh_receives_files_and_snapshot_with_group_readable_modes(
     root_mode = archive.stat()
     remote = SshRsync(caps, rsync_bin, host, str(archive))
 
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     monkeypatch.setenv("OPENCODE_DB", str(tmp_path / "missing.db"))
     monkeypatch.setattr("agentsview_shipper.cli.inspect_schedule", lambda path: ("not installed", False))

@@ -27,7 +27,7 @@ def _schedule_environment() -> dict[str, str]:
     path = os.environ.get("PATH", os.defpath)
     absolute_path = os.pathsep.join(p for p in path.split(os.pathsep) if os.path.isabs(p))
     environment = {"PATH": absolute_path or os.defpath}
-    for key in ("XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "PI_CODING_AGENT_DIR",
+    for key in ("XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME",
                 "CLAUDE_CONFIG_DIR", "CODEX_HOME", "OPENCODE_DB", "ANTIGRAVITY_CLI_DIR"):
         if value := os.environ.get(key):
             environment[key] = value

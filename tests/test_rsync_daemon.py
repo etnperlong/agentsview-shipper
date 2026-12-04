@@ -80,6 +80,7 @@ secrets file = {secrets}
                     time.sleep(0.02)
 
             shipper_config = tmp_path / "shipper.toml"
+            monkeypatch.setenv("HOME", str(tmp_path))
             monkeypatch.setenv("OPENCODE_DB", str(tmp_path / "missing.db"))
             monkeypatch.setattr("agentsview_shipper.cli.getpass", lambda _: "random-test-password")
             monkeypatch.setattr("agentsview_shipper.cli.inspect_schedule", lambda path: ("not installed", False))
@@ -131,6 +132,17 @@ secrets file = {secrets}
             assert 0 < delta.literal_data_bytes < first.literal_data_bytes
             assert delta.total_bytes_sent > 0
             assert (module / "opencode/opencode.db").read_bytes() == snapshot.read_bytes()
+
+            pi = tmp_path / "pi" / "sessions"
+            session = pi / "--fixture-project--" / "2026-01-01T00-00-00-000Z_fixture.jsonl"
+            session.parent.mkdir(parents=True)
+            session.write_text('{"type":"session","version":3,"id":"fixture","cwd":"/fixture/project"}\n')
+            pi_cfg = replace(load_config(shipper_config), pi=pi, state_dir=tmp_path / "state")
+            pi_report = sync_agents(pi_cfg, ("pi",), mode="backfill", days=30, dry_run=False,
+                                    force=False, verbose=False)
+            assert pi_report["agents"]["pi"]["transferred_files"] == 1
+            assert (module / "pi" / session.relative_to(pi)).read_bytes() == session.read_bytes()
+            assert not (module / "omp").exists()
 
             agy = tmp_path / "antigravity"
             relative = "conversations/11111111-2222-3333-4444-555555555555.db"

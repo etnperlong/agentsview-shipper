@@ -33,7 +33,7 @@ from .transport import (
     resolve_tailnet,
 )
 
-AGENTS = ("omp", "claude", "codex", "opencode", "antigravity-cli")
+AGENTS = ("omp", "pi", "claude", "codex", "opencode", "antigravity-cli")
 DAY_NS = 86_400 * 10**9
 
 
@@ -83,6 +83,8 @@ class Plan:
 def file_roots(cfg: Config, agent: str):
     if agent == "omp":
         return ((cfg.omp, "omp", jsonl),)
+    if agent == "pi":
+        return ((cfg.pi, "pi", jsonl),)
     if agent == "claude":
         return ((cfg.claude, "claude", jsonl),)
     if agent == "codex":

@@ -38,7 +38,8 @@ def cfg(tmp_path):
         bwlimit_kib=0,
         state_dir=tmp_path / "state", central_ts_host="center.tailnet.example",
         rsync_user="agentsview-rsync", rsync_module="desk", rsync_bin="rsync", password_file=password,
-        omp=tmp_path / "omp", claude=tmp_path / "claude", codex_sessions=tmp_path / "codex/sessions",
+        omp=tmp_path / "omp", pi=tmp_path / "pi", claude=tmp_path / "claude",
+        codex_sessions=tmp_path / "codex/sessions",
         codex_archived=tmp_path / "codex/archived_sessions", opencode_db=tmp_path / "oc/opencode.db",
         opencode_storage=tmp_path / "oc/storage", antigravity=tmp_path / "agy",
     )
@@ -70,6 +71,28 @@ def test_dry_run_never_builds_snapshot_or_writes_state(cfg, monkeypatch):
     assert backfill["omp"]["samples"] == ["omp/work/old.jsonl", "omp/work/recent.jsonl"]
     assert inc["opencode"]["samples"] == ["opencode/opencode.db"]
     assert not cfg.state_dir.exists()
+
+
+def test_pi_syncs_own_batch_state_with_cutoff_and_exclusions(cfg, remote):
+    old = _file(cfg.pi, "project/old.jsonl", "old")
+    os.utime(old, (1, 1))
+    _file(cfg.pi, "project/new.jsonl", "new")
+    _file(cfg.pi, "project/oauth-token.jsonl", "blocked")
+    _file(cfg.pi, "project/notes.md", "not a transcript")
+    _file(cfg.omp, "project/omp.jsonl", "omp")
+
+    assert _run(cfg, ("pi",))["agents"]["pi"]["status"] == "synced"
+    assert remote.calls == [("pi", ["project/new.jsonl"])]
+    state = read_state(cfg.state_dir)
+    assert list(state) == ["pi"]
+    assert state["pi"]["files"] == 1
+
+    assert _run(cfg, ("omp",))["agents"]["omp"]["status"] == "synced"
+    assert remote.calls[-1] == ("omp", ["project/omp.jsonl"])
+    assert list(read_state(cfg.state_dir)) == ["pi", "omp"]
+
+    assert _run(cfg, ("pi",), mode="backfill")["agents"]["pi"]["status"] == "synced"
+    assert remote.calls[-1] == ("pi", ["project/new.jsonl", "project/old.jsonl"])
 
 
 class Recorder:
@@ -230,7 +253,7 @@ def test_ssh_doctor_and_push_do_not_need_tailnet_or_daemon_password(cfg, remote,
     config.write_text(
         'transport = "ssh"\nssh_host = "archive.example.org"\nssh_path = "/srv/sessions/desktop"\n'
         + "".join(f"{key} = {json.dumps(str(getattr(cfg, key)))}\n" for key in (
-            "password_file", "state_dir", "omp", "claude", "codex_sessions", "codex_archived",
+            "password_file", "state_dir", "omp", "pi", "claude", "codex_sessions", "codex_archived",
             "opencode_db", "opencode_storage", "antigravity",
         )),
     )

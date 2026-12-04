@@ -26,6 +26,7 @@ from agentsview_shipper.config import (
 
 AGENT_ENV = (
     "PI_CODING_AGENT_DIR",
+    "PI_CODING_AGENT_SESSION_DIR",
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "OPENCODE_DB",
@@ -85,6 +86,7 @@ def test_defaults_for_missing_file(tmp_path, isolated_env):
     assert cfg.state_dir == state
     assert cfg.password_file == config_dir / "rsync.pass"
     assert cfg.omp == isolated_env / ".omp" / "agent" / "sessions"
+    assert cfg.pi == isolated_env / ".pi" / "agent" / "sessions"
     assert cfg.claude == isolated_env / ".claude" / "projects"
     assert cfg.codex_sessions == isolated_env / ".codex" / "sessions"
     assert cfg.codex_archived == isolated_env / ".codex" / "archived_sessions"
@@ -115,6 +117,7 @@ bwlimit_kib = 8192
 password_file = "secret.pass"
 state_dir = "state"
 omp = "data/omp"
+pi = "data/pi"
 claude = "/abs/claude"
 codex_sessions = "codex/sessions"
 codex_archived = "codex/archived"
@@ -136,6 +139,7 @@ antigravity = "antigravity"
     assert cfg.password_file == base / "secret.pass"
     assert cfg.state_dir == base / "state"
     assert cfg.omp == base / "data" / "omp"
+    assert cfg.pi == base / "data" / "pi"
     assert cfg.claude == Path("/abs/claude")
     assert cfg.codex_sessions == base / "codex" / "sessions"
     assert cfg.codex_archived == base / "codex" / "archived"
@@ -147,6 +151,22 @@ antigravity = "antigravity"
 def test_password_file_inside_source_is_rejected(tmp_path):
     path = write_config(tmp_path, 'omp = "sessions"\npassword_file = "sessions/private.jsonl"\n')
     with pytest.raises(ValueError, match="outside all source roots"):
+        load_config(path)
+
+
+def test_password_file_inside_pi_source_is_rejected(tmp_path):
+    path = write_config(tmp_path, 'pi = "sessions"\npassword_file = "sessions/private.jsonl"\n')
+    with pytest.raises(ValueError, match="outside all source roots"):
+        load_config(path)
+
+
+@pytest.mark.parametrize(
+    "pi,omp",
+    [("sessions", "sessions"), ("sessions", "sessions/omp"), ("sessions/pi", "sessions")],
+)
+def test_overlapping_pi_and_omp_roots_are_rejected(tmp_path, pi, omp):
+    path = write_config(tmp_path, f'pi = "{pi}"\nomp = "{omp}"\n')
+    with pytest.raises(ValueError, match="pi and omp"):
         load_config(path)
 
 
@@ -168,19 +188,18 @@ def test_rsync_module_follows_machine_name(tmp_path):
 
 
 def test_environment_source_overrides(tmp_path, monkeypatch, isolated_env):
-    pi = isolated_env / "pi-agent"
     claude = isolated_env / "claude-config"
     codex = isolated_env / "codex-home"
     antigravity = isolated_env / "antigravity"
     db = isolated_env / "custom" / "opencode.db"
-    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(pi))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude))
     monkeypatch.setenv("CODEX_HOME", str(codex))
     monkeypatch.setenv("ANTIGRAVITY_CLI_DIR", str(antigravity))
     monkeypatch.setenv("OPENCODE_DB", str(db))
 
     cfg = load_config(tmp_path / "missing.toml")
-    assert cfg.omp == pi / "sessions"
+    assert cfg.omp == isolated_env / ".omp" / "agent" / "sessions"
+    assert cfg.pi == isolated_env / ".pi" / "agent" / "sessions"
     assert cfg.claude == claude / "projects"
     assert cfg.codex_sessions == codex / "sessions"
     assert cfg.codex_archived == codex / "archived_sessions"
@@ -189,9 +208,19 @@ def test_environment_source_overrides(tmp_path, monkeypatch, isolated_env):
     assert cfg.opencode_storage == db.parent / "storage"
 
 
+@pytest.mark.parametrize("name", ["PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"])
+def test_shared_pi_env_is_not_autodiscovered(
+    tmp_path, monkeypatch, isolated_env, name
+):
+    monkeypatch.setenv(name, str(isolated_env / "legacy"))
+    cfg = load_config(tmp_path / "missing.toml")
+    assert cfg.omp == isolated_env / ".omp" / "agent" / "sessions"
+    assert cfg.pi == isolated_env / ".pi" / "agent" / "sessions"
+
+
 @pytest.mark.parametrize(
     "name",
-    ["PI_CODING_AGENT_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "OPENCODE_DB"],
+    ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "OPENCODE_DB"],
 )
 def test_relative_agent_env_is_rejected(tmp_path, monkeypatch, name):
     monkeypatch.setenv(name, "relative/path")
@@ -330,6 +359,7 @@ def test_invalid_opencode_probe_output_falls_back_on_init(
         ("bwlimit_kib", False, "bwlimit_kib"),
         ("bwlimit_kib", "100", "bwlimit_kib"),
         ("omp", 5, "omp"),
+        ("pi", 5, "pi"),
         ("opencode_db", "", "opencode_db"),
         ("state_dir", "", "state_dir"),
         ("unknown_key", 1, "unknown_key"),
@@ -444,6 +474,7 @@ SHARED_TEMPLATE_KEYS = (
     "schedule_interval_minutes",
     "state_dir",
     "omp",
+    "pi",
     "claude",
     "codex_sessions",
     "codex_archived",
@@ -473,6 +504,7 @@ def test_init_config_creates_exclusive_0600_template(tmp_path):
     assert cfg.ssh_host == ""
     assert cfg.ssh_path == ""
     assert cfg.window_days == 30
+    assert cfg.pi == Path.home() / ".pi" / "agent" / "sessions"
 
 
 def test_init_config_tailscale_recipe(tmp_path):
@@ -492,6 +524,16 @@ def test_init_config_rejects_unknown_transport_without_writing(tmp_path):
     path = tmp_path / "config.toml"
     with pytest.raises(ValueError, match="transport"):
         init_config(path, transport="rsyncd")
+    assert not path.exists()
+
+
+def test_init_config_rejects_overlapping_pi_defaults_without_writing(
+    tmp_path, isolated_env
+):
+    (isolated_env / ".pi").symlink_to(isolated_env / ".omp")
+    path = tmp_path / "config.toml"
+    with pytest.raises(ValueError, match="pi and omp"):
+        init_config(path)
     assert not path.exists()
 
 

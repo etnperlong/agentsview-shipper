@@ -87,10 +87,13 @@ Without `--force`, rsync compares SQLite snapshots by content and skips identica
 | Source | Inside a machine archive | Selected inputs |
 | --- | --- | --- |
 | oh-my-pi | `omp/` | Session JSONL only |
+| [Pi Coding Agent](https://pi.dev/) | `pi/` | Session JSONL only, with project subdirectories preserved |
 | Claude Code | `claude/` | Session JSONL only |
 | Codex | `codex/sessions/`, `codex/archived_sessions/` | Session JSONL in both roots |
 | OpenCode | `opencode/opencode.db`, `opencode/storage/` | Online SQLite snapshot, plus eligible legacy storage files when present |
 | Antigravity CLI | `antigravity-cli/` | Online snapshots of `conversations/<uuid>.db`, `brain/<uuid>/.system_generated/logs/transcript.jsonl`, and `history.jsonl` |
+
+Pi defaults to `~/.pi/agent/sessions/` and is included in `--agent all`, including scheduled syncs. To preview only Pi, run `agentsview-shipper sync --agent pi --dry-run --json`. If either agent uses a custom session directory, set `pi` or `omp` to that directory in the shipper config. Both agents use `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR`, so the shipper ignores those variables rather than risk labeling sessions with the wrong agent. Existing explicit `omp` paths are unchanged; if you relied on `PI_CODING_AGENT_DIR`, set `omp` to that home's `sessions/` directory.
 
 The Antigravity scope is CLI only: no IDE data, encrypted legacy `.pb` files, OAuth state, cache, or agent settings. AgentsView can show a less complete summary when a plaintext transcript does not cover the database steps. `history.jsonl` is one shared file and contains historical prompts; the window is applied to the file, not its records. See the [AgentsView configuration reference](https://github.com/kenn-io/agentsview/blob/main/docs/configuration.md#antigravity-cli-transcript-sources) for parser behavior.
 
@@ -115,6 +118,7 @@ Both recipes produce the same layout. Mount `/srv/agentsview-archive:/archive:ro
 | `agent` | `dir` |
 | --- | --- |
 | `omp` | `/archive/example-desktop/omp` |
+| `pi` | `/archive/example-desktop/pi` |
 | `claude` | `/archive/example-desktop/claude` |
 | `codex` | `/archive/example-desktop/codex/sessions` |
 | `codex` | `/archive/example-desktop/codex/archived_sessions` |
