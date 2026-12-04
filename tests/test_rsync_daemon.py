@@ -1,14 +1,18 @@
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import time
+from contextlib import closing
+from dataclasses import replace
 from io import StringIO
 
 import pytest
 
 from agentsview_shipper.cli import main
 from agentsview_shipper.config import load_config
+from agentsview_shipper.sync import sync_agents
 from agentsview_shipper.transport import Rsync, TransportError, probe_rsync
 
 
@@ -127,6 +131,39 @@ secrets file = {secrets}
             assert 0 < delta.literal_data_bytes < first.literal_data_bytes
             assert delta.total_bytes_sent > 0
             assert (module / "opencode/opencode.db").read_bytes() == snapshot.read_bytes()
+
+            agy = tmp_path / "antigravity"
+            relative = "conversations/11111111-2222-3333-4444-555555555555.db"
+            source = agy / relative
+            source.parent.mkdir(parents=True)
+            stored = module / "antigravity-cli" / relative
+            cfg = replace(load_config(shipper_config), antigravity=agy, state_dir=tmp_path / "state")
+
+            def sync_antigravity(mode, *, force=False):
+                return sync_agents(cfg, ("antigravity-cli",), mode=mode, days=30, dry_run=False,
+                                   force=force, verbose=False)["agents"]["antigravity-cli"]
+
+            with closing(sqlite3.connect(source)) as conn:
+                assert conn.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+                conn.execute("CREATE TABLE turns (message TEXT)")
+                conn.execute("INSERT INTO turns VALUES ('committed in WAL')")
+                conn.commit()
+                assert sync_antigravity("incremental")["transferred_files"] == 1
+                assert sync_antigravity("incremental")["status"] == "unchanged"
+
+                wal = source.with_suffix(".db-wal")
+                mtime = wal.stat().st_mtime_ns + 10**9
+                os.utime(wal, ns=(mtime, mtime))
+                for mode in ("incremental", "backfill"):
+                    repeated = sync_antigravity(mode)
+                    assert repeated["files"] == 1
+                    assert repeated["transferred_files"] == repeated["literal_data_bytes"] == 0
+
+                assert sync_antigravity("backfill", force=True)["transferred_files"] == 1
+                stored.unlink()
+                assert sync_antigravity("backfill")["transferred_files"] == 1
+                with closing(sqlite3.connect(f"{stored.as_uri()}?mode=ro", uri=True)) as copied_db:
+                    assert copied_db.execute("SELECT message FROM turns").fetchone() == ("committed in WAL",)
         finally:
             daemon.terminate()
             daemon.wait(timeout=5)

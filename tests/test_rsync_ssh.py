@@ -218,7 +218,11 @@ def test_real_ssh_receives_files_and_snapshot_with_group_readable_modes(
     first = remote.send_snapshot(snapshot, "opencode/opencode.db")
     assert first.transferred_files == 1
     assert first.literal_data_bytes == snapshot.stat().st_size
+    mtime = snapshot.stat().st_mtime_ns
+    unchanged_snapshot = remote.send_snapshot(snapshot, "opencode/opencode.db")
+    assert unchanged_snapshot.transferred_files == unchanged_snapshot.literal_data_bytes == 0
     snapshot.write_bytes(b"changed" + snapshot.read_bytes()[7:])
+    os.utime(snapshot, ns=(mtime, mtime))
     delta = remote.send_snapshot(snapshot, "opencode/opencode.db")
     assert 0 < delta.literal_data_bytes < first.literal_data_bytes
     stored = archive / "opencode/opencode.db"

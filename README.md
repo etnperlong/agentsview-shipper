@@ -82,6 +82,8 @@ For a live `sync --json`, each completed agent reports `literal_data_bytes` (rsy
 
 Incremental selects regular files modified in the last 30 days (`window_days` / `--window-days`). A resumed session becomes eligible again when its mtime changes. Keep the window **shorter** than the center's 90-day retention. Backfill ignores age and intentionally restores old source files; run it manually only. OpenCode's database is independent of the window. Use `--force` to send an unchanged database after resetting the receiver or restoring from an older backup.
 
+Without `--force`, rsync compares SQLite snapshots by content and skips identical copies even if their timestamps differ. Antigravity backfill still prepares and checks every database so it can restore missing snapshots. Changed snapshots still use block-level deltas.
+
 | Source | Inside a machine archive | Selected inputs |
 | --- | --- | --- |
 | oh-my-pi | `omp/` | Session JSONL only |

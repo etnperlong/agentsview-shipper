@@ -100,7 +100,7 @@ class Recorder:
             update(23)
         return TransferStats(len(files), 23, 100, transfer_size_bytes=23)
 
-    def send_snapshot(self, path, destination, **options):
+    def send_snapshot(self, path, destination, *, force=False, **options):
         self.staged.append(path)
         with sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True) as conn:
             assert conn.execute("SELECT message FROM turns").fetchone() == ("fixture",)

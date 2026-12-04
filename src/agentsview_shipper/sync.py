@@ -190,7 +190,7 @@ def _upload(send, *, bwlimit, stream, logger, label, total):
 
 def send_plan(
     cfg: Config, remote: Rsync | SshRsync, plan: Plan, *, agent: str,
-    bwlimit: int, progress: TextIO | None, logger: logging.Logger,
+    force: bool, bwlimit: int, progress: TextIO | None, logger: logging.Logger,
 ) -> TransferStats:
     sent = TransferStats()
     for batch in plan.batches:
@@ -217,11 +217,14 @@ def send_plan(
             staged = Path(staging) / snapshot.source.name
             sqlite_snapshot(snapshot.source, staged)
             os.utime(staged, ns=(snapshot.mtime_ns, snapshot.mtime_ns))
-            sent.add(_upload(
-                partial(remote.send_snapshot, staged, snapshot.destination), bwlimit=bwlimit,
-                stream=progress, logger=logger, label=f"{label} upload (logical)",
+            snapshot_stats = _upload(
+                partial(remote.send_snapshot, staged, snapshot.destination, force=force), bwlimit=bwlimit,
+                stream=progress, logger=logger, label=f"{label} sync (logical)",
                 total=staged.stat().st_size if progress is not None else None,
-            ))
+            )
+            sent.add(snapshot_stats)
+            if snapshot_stats.transferred_files == 0:
+                _phase(progress, logger, f"{label}: receiver already has identical content")
     return sent
 
 
@@ -305,7 +308,8 @@ def _run(cfg, agents, cutoff, state, dry_run, force, report, logger, bwlimit, pr
                     else:
                         result.update(remote_files=files, remote_bytes=size)
                         _phase(progress, logger, f"{agent}: remote {files:,} file(s), {format_size(size)}")
-                sent = send_plan(cfg, remote, plan, agent=agent, bwlimit=bwlimit, progress=progress, logger=logger)
+                sent = send_plan(cfg, remote, plan, agent=agent, force=force,
+                                 bwlimit=bwlimit, progress=progress, logger=logger)
                 stats = asdict(sent)
                 stats.pop("transfer_size_bytes")
                 result.update(stats)

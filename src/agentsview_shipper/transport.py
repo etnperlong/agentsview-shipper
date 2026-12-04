@@ -526,6 +526,7 @@ class _Transfer:
         path: Path,
         destination: str,
         *,
+        force: bool = False,
         bwlimit: int = 0,
         update: Callable[[int | None], None] | None = None,
     ) -> TransferStats:
@@ -554,7 +555,8 @@ class _Transfer:
             *self._compression_args(),
             "--no-whole-file",
             "--block-size=4096",
-            "--ignore-times",
+            # Same-size WAL updates can share an rsync timestamp with the last snapshot.
+            "--ignore-times" if force else "--checksum",
             "--stats",
         ]
         if update is not None:
