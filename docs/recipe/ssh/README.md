@@ -28,7 +28,9 @@ Then run the interactive wizard and choose SSH:
 agentsview-shipper config
 ```
 
-Enter the `Host` alias as `ssh_host` and the pre-created **absolute** per-machine directory as `ssh_path`; use path components made of letters, digits, dots, underscores, or hyphens, with no spaces or shell syntax. The wizard detects an existing config and offers its values as defaults, then runs an authenticated rsync dry-run handshake before saving. Nothing is written if the probe fails, you cancel, or input ends. The probe confirms connectivity and SSH authentication, not remote write permissions. SSH keys remain in `~/.ssh/config`; the wizard never asks for a private key or writes one. See [`config.toml.example`](config.toml.example) for the resulting values.
+Enter the `Host` alias as `ssh_host` and the pre-created **absolute** per-machine directory as `ssh_path`; use path components made of letters, digits, dots, underscores, or hyphens, with no spaces or shell syntax. The wizard detects an existing config and offers its values as defaults, then runs an authenticated rsync dry-run handshake before saving. SSH authentication and login settings come from `~/.ssh/config`; the wizard never prompts for or writes a password, passphrase, or private key. The probe confirms connectivity and SSH authentication, not remote write permissions.
+
+If the probe fails, the wizard offers `y` to save the structurally valid settings without verification, `N` (the default) to cancel, or `r` to retry with the previous answers as defaults. Structurally invalid settings cannot be saved even with `y`; use `r` to correct them. Cancellation or end of input writes nothing. See [`config.toml.example`](config.toml.example) for the resulting values.
 
 For offline or template automation, `agentsview-shipper init` (SSH is the default) writes the same config shape without prompting or probing; fill in the values and run `doctor` once the center is reachable. If you change where an existing alias points, either use a new alias in the shipper config or run `sync --mode backfill --force` so a previously checkpointed database is not skipped for a new receiver.
 

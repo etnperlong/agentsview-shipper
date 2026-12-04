@@ -59,6 +59,7 @@ def setup_probe(tmp_path, monkeypatch):
 class SetupProbe:
     def __init__(self, monkeypatch):
         self.calls = []
+        self.secrets = []
         self.error = None
         monkeypatch.setattr("agentsview_shipper.cli.make_remote", self.remote)
 
@@ -66,7 +67,13 @@ class SetupProbe:
         self.calls.append(cfg)
         return self
 
-    def check(self):
+    def check(self, *, password=None):
+        cfg = self.calls[-1]
+        if password is not None:
+            self.secrets.append(password)
+        elif cfg.transport == "tailscale":
+            assert cfg.password_file.stat().st_mode & 0o777 == 0o600
+            self.secrets.append(cfg.password_file.read_bytes())
         if self.error is not None:
             raise TransportError(self.error)
 
@@ -89,30 +96,28 @@ def test_config_saves_checked_ssh_settings_and_doctor_rechecks(tmp_path, monkeyp
     assert setup_probe.calls == [load_config(path)] * 2
 
 
-def test_config_requires_private_daemon_password_file(tmp_path, monkeypatch, capsys, setup_probe):
+def test_config_creates_private_daemon_password_file(tmp_path, monkeypatch, capsys, setup_probe):
     path = tmp_path / "shipper.toml"
-    password = tmp_path / "rsync.pass"
-    password.write_text("fixture-passphrase\n")
-    password.chmod(0o644)
-    answers = ("tailscale", "desk", "center.tailnet.example", "", "", str(password), "", "", "", "y")
-    _answers(monkeypatch, *answers)
-    assert main(["config", "--config", str(path)]) == 1
-    assert "chmod 600" in capsys.readouterr().err
-    assert not setup_probe.calls and not path.exists()
-
-    password.chmod(0o600)
+    monkeypatch.setattr("agentsview_shipper.cli.getpass", lambda _: "fixture-passphrase")
+    answers = ("tailscale", "desk", "center.tailnet.example", "", "", "", "", "", "y")
     _answers(monkeypatch, *answers)
     assert main(["config", "--config", str(path)]) == 0
     output = capsys.readouterr().out
+    cfg = load_config(path)
     assert "rsyncd: authenticated dry-run push probe succeeded" in output
     assert "fixture-passphrase" not in output + path.read_text()
-    assert setup_probe.calls[0].rsync_module == "desk"
+    assert cfg.rsync_module == "desk"
+    assert cfg.password_file.parent == path.parent
+    assert cfg.password_file.read_bytes() == b"fixture-passphrase"
+    assert cfg.password_file.stat().st_mode & 0o777 == 0o600
+    assert setup_probe.calls[0].password_file != cfg.password_file
+    assert not setup_probe.calls[0].password_file.exists()
     assert main(["doctor", "--config", str(path)]) == 0
-    assert len(setup_probe.calls) == 2
+    assert setup_probe.secrets == [b"fixture-passphrase"] * 2
 
 
 @pytest.mark.parametrize("failure, confirmation, expected", [
-    ("authentication failed", "yes", 1),
+    ("authentication failed", "", 1),
     (None, "", 0),
     (None, None, 1),
 ])
@@ -128,6 +133,86 @@ def test_config_keeps_original_on_failed_probe_or_no_confirmation(
     assert main(["--config", str(path), "config"]) == expected
     assert len(setup_probe.calls) == 1 and setup_probe.calls[0].ssh_path == "/new"
     assert path.read_text() == original
+
+
+def test_config_can_explicitly_save_unverified_connection(tmp_path, monkeypatch, capsys, setup_probe):
+    path = tmp_path / "shipper.toml"
+    monkeypatch.setattr("agentsview_shipper.cli.getpass", lambda _: "fixture-passphrase")
+    _answers(monkeypatch, "tailscale", "desk", "center.tailnet.example", "", "", "", "", "", "y")
+    setup_probe.error = "authentication failed"
+    assert main(["config", "--config", str(path)]) == 0
+    assert load_config(path).password_file.read_bytes() == b"fixture-passphrase"
+    output = capsys.readouterr()
+    assert "Save this unverified configuration anyway? (y/N/r)" in output.out
+    assert "Saved" in output.out and "unverified" in output.out
+    assert "Connection check failed: authentication failed" in output.err
+
+
+def test_config_retry_keeps_draft_and_reenters_password_after_target_change(
+    tmp_path, monkeypatch, capsys, setup_probe,
+):
+    path = tmp_path / "shipper.toml"
+    prompts = []
+
+    def getpass(prompt):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            setup_probe.error = "authentication failed"
+            return "first-passphrase"
+        setup_probe.error = None
+        return "second-passphrase"
+
+    monkeypatch.setattr("agentsview_shipper.cli.getpass", getpass)
+    _answers(monkeypatch, "tailscale", "desk", "old.tailnet.example", "uploader", "desktop", "", "14", "", "r",
+             "", "", "new.tailnet.example", "", "", "", "", "", "yes")
+    assert main(["config", "--config", str(path)]) == 0
+    cfg = load_config(path)
+    assert (cfg.machine_name, cfg.central_ts_host, cfg.rsync_user, cfg.rsync_module, cfg.window_days) == (
+        "desk", "new.tailnet.example", "uploader", "desktop", 14,
+    )
+    assert all("Enter to keep" not in prompt for prompt in prompts)
+    assert setup_probe.secrets == [b"first-passphrase", b"second-passphrase"]
+    output = capsys.readouterr()
+    assert "Incremental window (days) [14]" in output.out
+    assert "first-passphrase" not in output.out + output.err
+
+
+def test_config_rejects_username_prefix_then_retries_without_sending_secret(
+    tmp_path, monkeypatch, capsys, setup_probe,
+):
+    path = tmp_path / "shipper.toml"
+    passwords = iter(["uploader:fixture-passphrase", "fixture-passphrase"])
+    monkeypatch.setattr("agentsview_shipper.cli.getpass", lambda _: next(passwords))
+    _answers(monkeypatch, "tailscale", "desk", "center.tailnet.example", "uploader", "", "", "", "", "r",
+             "", "", "", "", "", "", "", "", "n")
+    assert main(["config", "--config", str(path)]) == 0
+    assert setup_probe.secrets == [b"fixture-passphrase"]
+    assert not path.exists() and not list(tmp_path.glob("rsync.pass*"))
+    output = capsys.readouterr()
+    assert "without the username and colon" in output.err
+    assert "fixture-passphrase" not in output.out + output.err
+
+
+def test_config_keeps_existing_password_when_reused_with_same_target(
+    tmp_path, monkeypatch, setup_probe,
+):
+    path = tmp_path / "shipper.toml"
+    password = tmp_path / "rsync.pass"
+    password.write_bytes(b"prior-passphrase\n")
+    password.chmod(0o600)
+    path.write_text('transport = "tailscale"\ncentral_ts_host = "center.tailnet.example"\n'
+                    'rsync_user = "uploader"\nrsync_module = "desk"\npassword_file = "rsync.pass"\n')
+
+    def getpass(prompt):
+        assert "Enter to keep" in prompt
+        return ""
+
+    monkeypatch.setattr("agentsview_shipper.cli.getpass", getpass)
+    _answers(monkeypatch, "", "", "", "", "", "", "", "", "yes")
+    assert main(["config", "--config", str(path)]) == 0
+    assert load_config(path).password_file == password
+    assert list(tmp_path.glob("rsync.pass*")) == [password]
+    assert setup_probe.secrets == [b"prior-passphrase\n"]
 
 
 def test_doctor_reports_failed_auth_and_still_scans_sources(tmp_path, capsys, setup_probe):

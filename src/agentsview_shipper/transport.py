@@ -374,17 +374,20 @@ class _Transfer:
 
     def check(self) -> None:
         """Verify the remote endpoint without listing or sending any source data."""
+        self._check(self._common_args(), "-", b"")
+
+    def _check(self, args: list[str], files_from: str, input_data: bytes) -> None:
         argv = [
             self.binary,
-            *self._common_args(),
+            *args,
             "--dry-run",
             "--from0",
-            "--files-from=-",
+            f"--files-from={files_from}",
             "--",
             "/",
             self._remote("", directory=True),
         ]
-        proc = _run(argv, timeout=_CHECK_TIMEOUT, input_data=b"")
+        proc = _run(argv, timeout=_CHECK_TIMEOUT, input_data=input_data)
         self._require_ok("rsync check", proc)
 
     def send_files(self, root: Path, paths: Sequence[str], destination: str) -> TransferStats:
@@ -520,9 +523,15 @@ class Rsync(_Transfer):
     def _remote(self, destination: str, *, directory: bool) -> str:
         return self._url(destination, directory=directory)
 
-    def _common_args(self) -> list[str]:
+    def check(self, *, password: bytes | None = None) -> None:
+        if password is None:
+            super().check()
+        else:
+            self._check(self._common_args(password_file="-"), os.devnull, password + b"\n")
+
+    def _common_args(self, *, password_file: str | Path | None = None) -> list[str]:
         return [
-            f"--password-file={self.password_file}",
+            f"--password-file={self.password_file if password_file is None else password_file}",
             "--timeout=30",
             "--contimeout=10",
         ]

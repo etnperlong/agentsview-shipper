@@ -13,6 +13,7 @@ wheels/
 /config.toml
 /rsyncd.conf
 rsync.pass
+rsync.pass-*
 rsync.password
 rsyncd*.secrets
 /state.json

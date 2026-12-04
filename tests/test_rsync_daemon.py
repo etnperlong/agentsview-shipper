@@ -3,13 +3,16 @@ import shutil
 import socket
 import subprocess
 import time
+from io import StringIO
 
 import pytest
 
+from agentsview_shipper.cli import main
+from agentsview_shipper.config import load_config
 from agentsview_shipper.transport import Rsync, probe_rsync
 
 
-def test_real_daemon_receives_nested_files_and_never_removes_old_ones(tmp_path):
+def test_real_daemon_receives_nested_files_and_never_removes_old_ones(tmp_path, monkeypatch, capsys):
     binary = shutil.which("rsync")
     if binary is None:
         pytest.skip("rsync executable unavailable")
@@ -30,9 +33,6 @@ def test_real_daemon_receives_nested_files_and_never_removes_old_ones(tmp_path):
     secrets = tmp_path / "secrets"
     secrets.write_text("fixture:random-test-password\n")
     secrets.chmod(0o600)
-    password = tmp_path / "password"
-    password.write_text("random-test-password\n")
-    password.chmod(0o600)
     config = tmp_path / "rsyncd.conf"
     is_root = os.getuid() == 0
     identity = f"uid = {os.getuid()}\ngid = {os.getgid()}" if is_root else ""
@@ -75,8 +75,19 @@ secrets file = {secrets}
                         pytest.fail("fixture rsyncd did not start on loopback")
                     time.sleep(0.02)
 
+            shipper_config = tmp_path / "shipper.toml"
+            monkeypatch.setenv("OPENCODE_DB", str(tmp_path / "missing.db"))
+            monkeypatch.setattr("agentsview_shipper.cli.getpass", lambda _: "random-test-password")
+            monkeypatch.setattr("agentsview_shipper.cli.tailscale_status", lambda: "Running")
+            monkeypatch.setattr("agentsview_shipper.sync.resolve_tailnet", lambda _: "100.127.255.240")
+            monkeypatch.setattr("agentsview_shipper.sync.Rsync", LoopbackRsync)
+            monkeypatch.setattr("sys.stdin", StringIO("tailscale\nfixture\ncenter.example\nfixture\nmachine\n\n\n\ny\n"))
+            assert main(["config", "--config", str(shipper_config)]) == 0
+            assert "authenticated dry-run push probe succeeded" in capsys.readouterr().out
+            assert main(["doctor", "--config", str(shipper_config)]) == 0
+            assert "authenticated dry-run push probe succeeded" in capsys.readouterr().out
+            password = load_config(shipper_config).password_file
             remote = LoopbackRsync(caps, binary, "100.127.255.240", "fixture", "machine", password)
-            remote.check()
             assert list(module.iterdir()) == [partials]
             sent = remote.send_files(src, [f"year/{path.name}"], "codex/sessions")
             assert sent.transferred_files == 1

@@ -37,6 +37,7 @@ def test_scan_filters_secrets_caches_and_sorts(tmp_path):
         "auth.json",
         "nested/AUTH.JSON",
         "agent/MyToken.txt",
+        "config/rsync.pass-1712345678",
         "keys/id.pem",
         "keys/id.key",
         "db/w.db-wal",
@@ -122,6 +123,7 @@ def test_is_excluded_rejects_unsafe_paths():
     assert is_excluded("projects/auth.json")
     assert is_excluded("projects/TOKENS/x")
     assert is_excluded("projects/Cache/x")
+    assert is_excluded("config/rsync.pass-1712345678")
     assert not is_excluded("projects/a/one.jsonl")
 
 
@@ -129,6 +131,9 @@ def test_is_excluded_rejects_unsafe_paths():
     "pattern",
     [
         "auth.json",
+        "rsync.pass",
+        "rsync.pass-*",
+        "rsync.password",
         "*token*",
         "*.key",
         "*.pem",

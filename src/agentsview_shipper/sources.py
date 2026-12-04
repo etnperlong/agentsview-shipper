@@ -19,6 +19,7 @@ from typing import Callable
 EXCLUDES: tuple[str, ...] = (
     "auth.json",
     "rsync.pass",
+    "rsync.pass-*",
     "rsync.password",
     "*token*",
     "*.key",

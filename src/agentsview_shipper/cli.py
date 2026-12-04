@@ -3,6 +3,8 @@ import json
 import shlex
 import sqlite3
 import sys
+import warnings
+from getpass import GetPassWarning, getpass
 from pathlib import Path
 
 from .config import (
@@ -19,7 +21,14 @@ from .config import (
 from .schedule import generate_schedule
 from .sources import antigravity_db, db_signature, scan
 from .state import SyncBusy, read_state
-from .sync import AGENTS, file_roots, make_remote, open_signature_status, sync_agents
+from .sync import (
+    AGENTS,
+    file_roots,
+    make_remote,
+    open_signature_status,
+    sync_agents,
+    target_key,
+)
 from .transport import RsyncCapabilities, TransportError, probe_rsync, tailscale_status
 
 
@@ -76,20 +85,28 @@ def _size(size: int) -> str:
     return f"{size} B"
 
 
-def _check_connection(cfg: Config, caps: RsyncCapabilities) -> None:
+def _check_endpoint(cfg: Config) -> None:
+    if cfg.transport == "ssh":
+        if not cfg.ssh_host or not cfg.ssh_path:
+            raise ValueError("Set ssh_host and ssh_path with agentsview-shipper config.")
+    elif not cfg.central_ts_host:
+        raise ValueError("Set central_ts_host with agentsview-shipper config.")
+
+
+def _check_connection(cfg: Config, caps: RsyncCapabilities, *, password: bytes | None = None) -> None:
     missing = [flag for flag, supported in (("--mkpath", caps.mkpath), ("--from0", caps.from0))
                if not supported]
     if missing:
         raise TransportError("rsync is missing required options: " + " ".join(missing))
-    if cfg.transport == "ssh":
-        if not cfg.ssh_host or not cfg.ssh_path:
-            raise ValueError("Set ssh_host and ssh_path with agentsview-shipper config.")
-    else:
-        if not cfg.central_ts_host:
-            raise ValueError("Set central_ts_host with agentsview-shipper config.")
+    _check_endpoint(cfg)
+    if cfg.transport == "tailscale" and password is None:
         check_password_file(cfg.password_file)
         print("Password file: owned regular file with mode 0600")
-    make_remote(cfg, caps).check()
+    remote = make_remote(cfg, caps)
+    if password is None:
+        remote.check()
+    else:
+        remote.check(password=password)
     protocol = "SSH" if cfg.transport == "ssh" else "rsyncd"
     print(f"{protocol}: authenticated dry-run push probe succeeded (no files sent)")
 
@@ -99,50 +116,128 @@ def _prompt(label: str, current: object) -> str:
     return input(f"{label}{suffix}: ").strip() or str(current)
 
 
-def _configure(path: Path) -> int:
-    original = read_setup_config(path)
-    current = config_for_setup(path, original)
-    print(f"Config: {path}")
-    transport = _prompt("Transport (ssh/tailscale)", current.transport)
+def _setup_fields(current: Config, draft: dict[str, object], *, existing: bool) -> None:
+    def ask(key: str, label: str, default: object = None) -> str:
+        value = _prompt(label, draft.get(key, getattr(current, key) if default is None else default))
+        draft[key] = value
+        return value
+
+    transport = ask("transport", "Transport (ssh/tailscale)")
     if transport not in TRANSPORTS:
         raise ValueError("Choose either ssh or tailscale.")
-    machine = _prompt("Machine name", current.machine_name)
-    overrides: dict[str, object] = {
-        "transport": transport,
-        "machine_name": machine,
-        "opencode_db": str(current.opencode_db),
-    }
+    machine = ask("machine_name", "Machine name")
     if transport == "ssh":
         print("SSH user, port, and keys come from your OpenSSH configuration.")
-        overrides["ssh_host"] = _prompt("SSH host or alias", current.ssh_host)
-        overrides["ssh_path"] = _prompt("Remote archive directory (absolute)", current.ssh_path)
+        ask("ssh_host", "SSH host or alias")
+        ask("ssh_path", "Remote archive directory (absolute)")
     else:
-        print("Prepare an rsync password file with mode 0600; only enter its path here.")
-        overrides["central_ts_host"] = _prompt("Center Tailscale IP or MagicDNS", current.central_ts_host)
-        overrides["rsync_user"] = _prompt("rsyncd user", current.rsync_user)
-        overrides["rsync_module"] = _prompt("rsyncd module", current.rsync_module if original else machine)
-        overrides["password_file"] = _prompt("Password file path", current.password_file)
-    overrides["rsync_bin"] = _prompt("rsync executable", current.rsync_bin)
-    try:
-        overrides["window_days"] = int(_prompt("Incremental window (days)", current.window_days))
-    except ValueError:
-        raise ValueError("Incremental window must be a positive integer.") from None
+        ask("central_ts_host", "Center Tailscale IP or MagicDNS")
+        ask("rsync_user", "rsyncd user")
+        ask("rsync_module", "rsyncd module", current.rsync_module if existing else machine)
+    ask("rsync_bin", "rsync executable")
+    ask("window_days", "Incremental window (days)")
     if _prompt("Change local source or state paths? (y/N)", "n").lower() in {"y", "yes"}:
         for name in ("omp", "claude", "codex_sessions", "codex_archived", "opencode_db",
                      "opencode_storage", "antigravity", "state_dir"):
-            overrides[name] = _prompt(name, getattr(current, name))
+            ask(name, name)
 
-    cfg = config_for_setup(path, original, overrides)
-    print("Checking the connection without sending files...")
-    _check_connection(cfg, probe_rsync(cfg.rsync_bin))
-    if original is not None:
-        print("Saving regenerates TOML comments and formatting.")
-    if _prompt("Save this configuration? (y/N)", "n").lower() not in {"y", "yes"}:
-        print("Configuration not saved.")
+
+def _setup_password(cfg: Config, *, reusable: bool) -> bytes | None:
+    prompt = "rsyncd password (Enter to keep current): " if reusable else "rsyncd password: "
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", GetPassWarning)
+        try:
+            password = getpass(prompt)
+        except GetPassWarning:
+            raise ValueError("A terminal with hidden input is required to enter a password.") from None
+    if not password:
+        if reusable:
+            return None
+        raise ValueError("Enter the rsyncd password.")
+    if password.startswith(cfg.rsync_user + ":"):
+        raise ValueError("Enter only the password, without the username and colon.")
+    secret = password.encode("utf-8")
+    if len(secret) > 511 or any(char in secret for char in (b"\r", b"\n", b"\0")):
+        raise ValueError("rsyncd password must be a single line of at most 511 UTF-8 bytes.")
+    return secret
+
+
+def _setup_decision(label: str, *, valid: bool) -> str:
+    while True:
+        answer = input(f"{label} ({'y/N/r' if valid else 'N/r'}): ").strip().lower()
+        if answer in {"", "n", "no"}:
+            return "no"
+        if answer in {"r", "retry"}:
+            return "retry"
+        if valid and answer in {"y", "yes"}:
+            return "yes"
+        print("Enter y, N, or r." if valid else "Invalid settings cannot be saved; enter N or r.")
+
+
+def _configure(path: Path) -> int:
+    original = read_setup_config(path)
+    current = config_for_setup(path, original)
+    draft: dict[str, object] = {"opencode_db": str(current.opencode_db)}
+    saved_target = target_key(current) if current.transport == "tailscale" else None
+    entered_target = None
+    entered_password = None
+    print(f"Config: {path}")
+    while True:
+        try:
+            _setup_fields(current, draft, existing=original is not None)
+            try:
+                days = int(str(draft["window_days"]))
+            except ValueError:
+                raise ValueError("Incremental window must be a positive integer.") from None
+            overrides = {**draft, "window_days": days}
+            inactive = ("central_ts_host", "rsync_user", "rsync_module") if draft["transport"] == "ssh" else (
+                "ssh_host", "ssh_path",
+            )
+            for key in inactive:
+                overrides.pop(key, None)
+            cfg = config_for_setup(path, original, overrides)
+            _check_endpoint(cfg)
+            password = None
+            if cfg.transport == "tailscale":
+                target = target_key(cfg)
+                if entered_target != target:
+                    entered_password = None
+                if entered_password is None and target == saved_target:
+                    try:
+                        check_password_file(cfg.password_file)
+                    except (ValueError, OSError):
+                        saved_target = None
+                password = _setup_password(
+                    cfg, reusable=entered_password is not None or target == saved_target,
+                ) or entered_password
+                entered_target, entered_password = target, password
+            else:
+                entered_target = entered_password = None
+        except (ValueError, OSError) as exc:
+            print(f"Invalid configuration: {exc}", file=sys.stderr)
+            if _setup_decision("Retry configuration?", valid=False) == "retry":
+                continue
+            return 1
+
+        print("Checking the connection without sending files...", flush=True)
+        verified = True
+        try:
+            _check_connection(cfg, probe_rsync(cfg.rsync_bin), password=password)
+        except (TransportError, ValueError, OSError) as exc:
+            print(f"Connection check failed: {exc}", file=sys.stderr)
+            verified = False
+        if original is not None:
+            print("Saving regenerates TOML comments and formatting.")
+        prompt = "Save this configuration?" if verified else "Save this unverified configuration anyway?"
+        decision = _setup_decision(prompt, valid=True)
+        if decision == "retry":
+            continue
+        if decision == "no":
+            print("Configuration not saved.")
+            return 0 if verified else 1
+        save_setup_config(path, cfg, original, password=password)
+        print(f"Saved {path}" + ("" if verified else " (unverified; run doctor before syncing)"))
         return 0
-    save_setup_config(path, cfg, original)
-    print(f"Saved {path}")
-    return 0
 
 
 def _doctor(cfg: Config, config: Path) -> int:

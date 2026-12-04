@@ -767,3 +767,159 @@ def test_save_setup_config_absent_never_clobbers(tmp_path):
     with pytest.raises(FileExistsError):
         save_setup_config(path, cfg, None)
     assert path.read_text(encoding="utf-8") == appeared
+
+
+def test_save_setup_config_writes_typed_password_sibling(tmp_path):
+    path = tmp_path / "cfg" / "config.toml"
+    cfg = config_for_setup(
+        path,
+        None,
+        {
+            "transport": "tailscale",
+            "central_ts_host": "center.tailnet.example",
+            "opencode_db": tmp_path / "opencode.db",
+        },
+    )
+    previous = cfg.password_file
+
+    save_setup_config(path, cfg, None, password=b"s3cret")
+
+    saved = load_config(path)
+    assert saved.password_file.parent == path.parent
+    assert saved.password_file.name.startswith("rsync.pass-")
+    assert saved.password_file != previous
+    assert saved.password_file.read_bytes() == b"s3cret"
+    assert stat.S_IMODE(saved.password_file.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert f'password_file = "{saved.password_file}"' in path.read_text(encoding="utf-8")
+    assert not previous.exists()
+
+
+def test_save_setup_config_without_password_keeps_password_file(tmp_path):
+    path = write_config(
+        tmp_path,
+        'transport = "tailscale"\ncentral_ts_host = "center.tailnet.example"\n'
+        'password_file = "rsync.pass"\n',
+    )
+    original = read_setup_config(path)
+    cfg = config_for_setup(path, original)
+
+    save_setup_config(path, cfg, original)
+
+    assert load_config(path).password_file == cfg.password_file
+    assert not list(path.parent.glob("rsync.pass-*"))
+
+
+@pytest.mark.parametrize("password", [b"", b"line\nbreak", b"line\rbreak", b"a\x00b", "text"])
+def test_save_setup_config_rejects_invalid_password(tmp_path, password):
+    path = tmp_path / "config.toml"
+    cfg = config_for_setup(path, None, {"opencode_db": tmp_path / "opencode.db"})
+
+    with pytest.raises(ValueError, match="password"):
+        save_setup_config(path, cfg, None, password=password)
+    assert not path.exists()
+    assert not list(tmp_path.glob("rsync.pass-*"))
+
+
+def test_save_setup_config_typed_password_never_overwrites_previous(tmp_path):
+    path = write_config(
+        tmp_path,
+        'transport = "tailscale"\ncentral_ts_host = "center.tailnet.example"\n'
+        'password_file = "rsync.pass"\n',
+    )
+    existing = path.parent / "rsync.pass"
+    existing.write_bytes(b"old-secret")
+    existing.chmod(0o600)
+    original = read_setup_config(path)
+    cfg = config_for_setup(path, original)
+
+    save_setup_config(path, cfg, original, password=b"new-secret")
+
+    assert existing.read_bytes() == b"old-secret"
+    saved = load_config(path)
+    assert saved.password_file != existing
+    assert saved.password_file.read_bytes() == b"new-secret"
+
+
+def test_save_setup_config_stale_never_creates_password(tmp_path):
+    path = write_config(tmp_path, 'machine_name = "one"\n')
+    original = read_setup_config(path)
+    cfg = config_for_setup(path, original)
+    changed = 'machine_name = "two"\n'
+    path.write_text(changed, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="changed on disk"):
+        save_setup_config(path, cfg, original, password=b"secret")
+    assert not list(path.parent.glob("rsync.pass-*"))
+    assert path.read_text(encoding="utf-8") == changed
+
+
+def test_save_setup_config_failed_replace_removes_new_password(tmp_path, monkeypatch):
+    path = write_config(
+        tmp_path,
+        'transport = "tailscale"\ncentral_ts_host = "center.tailnet.example"\n'
+        'password_file = "rsync.pass"\n',
+    )
+    existing = path.parent / "rsync.pass"
+    existing.write_bytes(b"old-secret")
+    original = read_setup_config(path)
+    cfg = config_for_setup(path, original)
+
+    def fail_replace(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(mod.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="No space left"):
+        save_setup_config(path, cfg, original, password=b"new-secret")
+
+    assert existing.read_bytes() == b"old-secret"
+    assert not list(path.parent.glob("rsync.pass-*"))
+    assert read_setup_config(path) == original
+
+
+def test_save_setup_config_failed_publish_removes_new_password(tmp_path, monkeypatch):
+    path = tmp_path / "config.toml"
+    cfg = config_for_setup(path, None, {"opencode_db": tmp_path / "opencode.db"})
+
+    def fail_link(*args, **kwargs):
+        raise FileExistsError("appeared")
+
+    monkeypatch.setattr(mod.os, "link", fail_link)
+    with pytest.raises(FileExistsError):
+        save_setup_config(path, cfg, None, password=b"secret")
+
+    assert not list(tmp_path.glob("rsync.pass-*"))
+    assert not path.exists()
+
+
+def test_save_setup_config_keeps_password_after_publish_fsync_error(tmp_path, monkeypatch):
+    path = tmp_path / "config.toml"
+    cfg = config_for_setup(path, None, {"opencode_db": tmp_path / "opencode.db"})
+
+    def fail_fsync(parent):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(mod, "_fsync_dir", fail_fsync)
+    with pytest.raises(OSError, match="Input/output error"):
+        save_setup_config(path, cfg, None, password=b"secret")
+
+    saved = load_config(path)
+    assert saved.password_file.read_bytes() == b"secret"
+
+
+def test_save_setup_config_password_inside_source_is_rejected(tmp_path):
+    source = tmp_path / "sessions"
+    source.mkdir()
+    path = source / "config.toml"
+    cfg = config_for_setup(
+        path,
+        None,
+        {"omp": source, "opencode_db": tmp_path / "opencode.db"},
+    )
+
+    with pytest.raises(ValueError, match="outside all source roots"):
+        save_setup_config(path, cfg, None, password=b"secret")
+
+    assert not list(source.glob("rsync.pass-*"))
+    assert not path.exists()

@@ -13,10 +13,11 @@ import stat
 import subprocess
 import tempfile
 import tomllib
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 
 APP_NAME = "agentsview-shipper"
+PASSWORD_PREFIX = "rsync.pass-"
 CONFIG_ENV = "AGENTSVIEW_SHIPPER_CONFIG"
 DEFAULT_RSYNC_USER = "agentsview-rsync"
 DEFAULT_WINDOW_DAYS = 30
@@ -152,24 +153,40 @@ def config_for_setup(
     return _finalize(values, present)
 
 
-def save_setup_config(path: Path, cfg: Config, original: bytes | None) -> None:
-    """Atomically publish a normalized config, refusing stale or symlinked paths."""
+def save_setup_config(
+    path: Path, cfg: Config, original: bytes | None, *, password: bytes | None = None
+) -> None:
+    """Atomically publish a normalized config, refusing stale or symlinked paths.
+
+    A non-None *password* (bytes, no newline) is written to a fresh 0600 file
+    beside the config and the TOML points at it; existing password files are
+    never overwritten or removed.
+    """
     path = Path(path).expanduser()
     current = read_setup_config(path)
     if original is None and current is not None:
         raise FileExistsError(f"{path} appeared; refusing to overwrite")
     if current != original:
         raise ValueError(f"{path} changed on disk; refusing to overwrite")
+    if password is not None:
+        password = _password_bytes(password)
 
-    content = _render_template(_config_values(cfg), full=True).encode("utf-8")
     parent = path.parent
     if not parent.exists():
         parent.mkdir(parents=True, exist_ok=True)
         os.chmod(parent, 0o700)
 
-    fd, tmp_name = tempfile.mkstemp(dir=parent, prefix=f".{path.name}.", suffix=".tmp")
-    tmp = Path(tmp_name)
+    created: Path | None = None
+    published = False
+    fd = -1
+    tmp: Path | None = None
     try:
+        if password is not None:
+            created = _write_password_file(cfg, parent, password)
+            cfg = replace(cfg, password_file=created)
+        content = _render_template(_config_values(cfg), full=True).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(dir=parent, prefix=f".{path.name}.", suffix=".tmp")
+        tmp = Path(tmp_name)
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as handle:
             fd = -1
@@ -183,14 +200,56 @@ def save_setup_config(path: Path, cfg: Config, original: bytes | None) -> None:
                 raise FileExistsError(f"{path} appeared; refusing to overwrite") from None
         else:
             os.replace(tmp, path)
+        published = True
         _fsync_dir(parent)
     finally:
         if fd >= 0:
             os.close(fd)
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except FileNotFoundError:
+                pass
+        # Once the config names the credential it must survive fsync failures.
+        if created is not None and not published:
+            try:
+                created.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def _password_bytes(value: object) -> bytes:
+    if not isinstance(value, bytes) or not value or any(
+        char in value for char in (b"\n", b"\r", b"\x00")
+    ):
+        raise ValueError(
+            "password must be non-empty bytes without newline or NUL characters"
+        )
+    return value
+
+
+def _write_password_file(cfg: Config, parent: Path, password: bytes) -> Path:
+    """Create a fresh 0600 sibling credential without reading or replacing others."""
+    fd, name = tempfile.mkstemp(dir=parent, prefix=PASSWORD_PREFIX)
+    created = Path(name)
+    try:
+        os.fchmod(fd, 0o600)
+        # Never write the secret until its final path is outside every source.
+        _check_private(replace(cfg, password_file=created))
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(password)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
         try:
-            tmp.unlink()
+            created.unlink()
         except FileNotFoundError:
             pass
+        raise
+    return created
 
 
 def init_config(path: Path, *, transport: str = "ssh") -> Config:
@@ -425,6 +484,11 @@ def _finalize(values: dict[str, object], present: set[str]) -> Config:
         values["opencode_storage"] = Path(values["opencode_db"]).parent / "storage"
 
     cfg = Config(**values)
+    _check_private(cfg)
+    return cfg
+
+
+def _check_private(cfg: Config) -> None:
     private = (cfg.password_file.resolve(), cfg.state_dir.resolve())
     roots = (cfg.omp, cfg.claude, cfg.codex_sessions, cfg.codex_archived,
              cfg.opencode_storage, cfg.antigravity)
@@ -434,7 +498,6 @@ def _finalize(values: dict[str, object], present: set[str]) -> Config:
             raise ValueError("password_file and state_dir must be outside all source roots")
     if cfg.opencode_db.resolve() == private[0]:
         raise ValueError("opencode_db cannot point to password_file")
-    return cfg
 
 
 def _config_values(cfg: Config) -> dict[str, object]:

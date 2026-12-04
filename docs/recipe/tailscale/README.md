@@ -12,21 +12,33 @@ Create the secrets file named in the module. It must be owned by the daemon star
 
 ## 2. Configure the client
 
-Create the password file first, outside the session source trees: use the default XDG config directory, or a path of your own set as `password_file`. Put **only** the matching password on one line. It must be an owned regular file with mode `0600`, not a symlink.
-
-```sh
-(umask 077; printf '%s\n' 'the-module-password' > "${XDG_CONFIG_HOME:-$HOME/.config}/agentsview-shipper/rsync.pass")
-```
-
-Then run the interactive wizard and choose Tailscale:
+Run the interactive wizard and choose Tailscale:
 
 ```sh
 agentsview-shipper config
 ```
 
-At the prompts, set `central_ts_host` to the center's actual Tailscale IP or MagicDNS name and point the wizard at the password file you prepared. The wizard detects an existing config and offers its values as defaults, then runs an authenticated rsync dry-run handshake against the module. Nothing is written if the probe fails, you cancel, or input ends. The probe confirms connectivity and module authentication, not remote write permissions. The rsync password file is prepared separately and only its path is requested. Existing shipper configs without an explicit `transport` still use this recipe. The rsyncd module defaults to `machine_name` when `rsync_module` is left blank or omitted. See [`config.toml.example`](config.toml.example) for the resulting values.
+At the prompts, set `central_ts_host` to the center's actual Tailscale IP or MagicDNS name, and set the rsync user and module to match the daemon. The wizard asks for the rsync password without echoing it and expects only the raw password, not `user:password`. It writes a dedicated `rsync.pass-*` credential next to the active config with mode `0600` and records that path as `password_file`; you do not need to create the password file by hand.
 
-For offline or template automation, `agentsview-shipper init --transport tailscale` writes a commented config without prompting or probing; fill in the values and run `doctor` once the center is reachable.
+The wizard detects an existing config and offers its values as defaults. If the endpoint, rsync user, and module are unchanged, pressing Enter at the password prompt keeps the current credential; it reuses the existing credential file only when the endpoint is unchanged and the file still has mode `0600`. Changing the endpoint requires entering the new password. It then runs an authenticated rsync dry-run handshake against the module without uploading files. The probe confirms connectivity and module authentication, not remote write permissions. If the probe fails, choose `y` to save the structurally valid settings without verification, `N` (the default) to cancel, or `r` to retry with the previous answers as defaults. Structurally invalid settings or an empty or invalid password entry cannot be saved even with `y`; use `r` to correct them. Cancellation or end of input persists nothing. New credentials never overwrite old `rsync.pass-*` files; delete an unused one only after confirming no other config refers to it.
+
+Existing shipper configs without an explicit `transport` still use this recipe. The rsyncd module defaults to `machine_name` when `rsync_module` is left blank or omitted. See [`config.toml.example`](config.toml.example) for the resulting values.
+
+For offline or template automation, `agentsview-shipper init --transport tailscale` writes a commented config without prompting or probing. It does not create a credential. Create a separate regular password file with mode `0600`, containing only the password and a trailing newline, and set `password_file` to it. Create the file without putting the secret on a command line or in shell history, for example:
+
+```bash
+(
+set -e
+set -o noclobber                   # refuse to overwrite an existing credential
+pass_file="${XDG_CONFIG_HOME:-$HOME/.config}/agentsview-shipper/rsync.pass"
+( umask 077; : > "$pass_file" )
+read -rsp 'rsync password: ' password
+printf '\n%s\n' "$password" >> "$pass_file"
+unset password
+)
+```
+
+Then fill in the remaining values and run `doctor` once the center is reachable.
 
 ```sh
 agentsview-shipper doctor

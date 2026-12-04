@@ -29,15 +29,17 @@ The Git install follows the default branch. For a reproducible install, append `
 
 ## Configure and check
 
-Follow a recipe to prepare the center and its credentials first, then create the client config with the interactive wizard:
+Follow a recipe to prepare the center, then create the client config with the interactive wizard:
 
 ```sh
 agentsview-shipper config
 ```
 
-The wizard detects an existing config and offers its current values as defaults. In one pass it asks for the transport, machine name, the transport's endpoint and authentication path (the SSH `Host` alias and remote directory, or the Tailscale host and password-file path), the incremental window, the rsync executable, and optional source and state paths. Before writing anything it runs the same authenticated rsync dry-run handshake as `doctor`. That proves connectivity and SSH/rsyncd authentication; it does not test remote write permissions. The file is saved only after the probe succeeds and you explicitly confirm. On probe failure, cancellation, or end of input, nothing is changed.
+The wizard detects an existing config and offers its current values as defaults. In one pass it asks for the transport, machine name, the transport's endpoint and authentication details (the SSH `Host` alias and remote directory, or the Tailscale host plus rsync user and module), the incremental window, the rsync executable, and optional source and state paths. For Tailscale it asks for the rsync password without echoing it and expects only the raw password, not `user:password`; it writes a dedicated `rsync.pass-*` credential next to the active config, mode `0600`, and records that path. On an existing config whose endpoint, user, and module are unchanged, pressing Enter at the password prompt keeps the current credential, provided its file is still a regular `0600` file; changing the endpoint requires entering the new password. Before writing anything it runs the same authenticated rsync dry-run handshake as `doctor`, using the password only for that check and sending no files. That proves connectivity and SSH/rsyncd authentication; it does not test remote write permissions.
 
-SSH login settings stay in `~/.ssh/config`; point the wizard at the host or alias, not a private key. For Tailscale, prepare the password file first as the recipe describes, then enter its path. Saving regenerates TOML comments and formatting. Run `init` instead for an offline template (see below).
+If the probe fails, choose `y` to save the structurally valid settings without verification, `N` (the default) to cancel, or `r` to retry with the previous answers as defaults. Structurally invalid settings or an empty or invalid password entry cannot be saved even with `y`; use `r` to correct them. Cancellation or end of input persists nothing. The wizard never overwrites an existing credential file, so an old `rsync.pass-*` can be deleted after you confirm no other config refers to it.
+
+SSH login settings stay in `~/.ssh/config`; point the wizard at the host or alias, not a private key. SSH authentication uses your OpenSSH configuration and never prompts for a password or passphrase. Saving regenerates TOML comments and formatting. Run `init` instead for an offline template (see below).
 
 The default config path is `${XDG_CONFIG_HOME:-$HOME/.config}/agentsview-shipper/config.toml`. To use another file, pass `--config PATH` or set `AGENTSVIEW_SHIPPER_CONFIG`.
 
@@ -49,7 +51,7 @@ agentsview-shipper sync --mode incremental --dry-run --json
 
 `doctor` reports local candidates every time and, when the transport is configured, repeats the same authenticated rsync handshake without sending files. It exits nonzero when connectivity or authentication cannot be confirmed. It is not a remote write-permission test. `sync --dry-run` stays local: it does not contact the receiver, create SQLite snapshots, or update state. Counts and bytes are candidate estimates; preview paths are relative to the destination module.
 
-For offline or template automation, `agentsview-shipper init [--transport tailscale]` writes a commented config without prompts, network access, or a probe. Use it when the center is not reachable yet, then fill in the values and run `doctor`.
+For offline or template automation, `agentsview-shipper init [--transport tailscale]` writes a commented config without prompts, network access, or a probe. Use it when the center is not reachable yet, then fill in the values and run `doctor`. For Tailscale, `init` does not create a credential; create a separate regular password file with mode `0600` containing only the password and set `password_file` to it, or run the wizard once the center is reachable and let it manage the credential.
 
 For transfers, the client uses zstd and xxh3/xxh128 where supported, falling back to legacy compression and rsync's default checksum. Use a recent rsync on both ends for the modern algorithms.
 
