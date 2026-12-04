@@ -53,6 +53,7 @@ def setup_probe(tmp_path, monkeypatch):
         version="3.5.2", zstd=True, checksum="xxh3", mkpath=True, from0=True,
     ))
     monkeypatch.setattr("agentsview_shipper.cli.tailscale_status", lambda: "Running")
+    monkeypatch.setattr("agentsview_shipper.cli.inspect_schedule", lambda path: ("not installed", False))
     return SetupProbe(monkeypatch)
 
 
@@ -215,6 +216,16 @@ def test_config_keeps_existing_password_when_reused_with_same_target(
     assert setup_probe.secrets == [b"prior-passphrase\n"]
 
 
+def test_doctor_reports_invalid_timer_even_when_connection_passes(tmp_path, capsys, setup_probe, monkeypatch):
+    path = tmp_path / "shipper.toml"
+    path.write_text('transport = "ssh"\nssh_host = "archive.example.org"\nssh_path = "/archive"\n')
+    monkeypatch.setattr("agentsview_shipper.cli.inspect_schedule", lambda config: ("timer config mismatch", True))
+    assert main(["doctor", "--config", str(path)]) == 1
+    output = capsys.readouterr().out
+    assert "Automatic sync: timer config mismatch" in output
+    assert "authenticated dry-run push probe succeeded" in output
+
+
 def test_doctor_reports_failed_auth_and_still_scans_sources(tmp_path, capsys, setup_probe):
     path = tmp_path / "shipper.toml"
     path.write_text('transport = "ssh"\nssh_host = "archive.example.org"\nssh_path = "/archive"\n')
@@ -236,6 +247,8 @@ def test_doctor_fails_when_endpoint_is_unconfigured(tmp_path, capsys, setup_prob
 @pytest.mark.parametrize("system", ["Linux", "Darwin"])
 def test_schedule_generates_templates_without_installing(tmp_path, monkeypatch, capsys, system):
     exe = tmp_path / "uv tools" / "agentsview-shipper"
+    exe.parent.mkdir()
+    exe.touch(mode=0o700)
     config = tmp_path / "custom config.toml"
     config.write_text('opencode_db = "missing.db"\nstate_dir = "state"\n')
     out = tmp_path / "templates"
@@ -248,8 +261,10 @@ def test_schedule_generates_templates_without_installing(tmp_path, monkeypatch, 
         unit = (out / "agentsview-shipper.service").read_text()
         timer = (out / "agentsview-shipper.timer").read_text()
         assert f'"{exe}" "--config={config}" "sync" "--mode" "incremental"' in unit
-        assert "OnCalendar=*-*-* *:00,30:00" in timer
-        assert "Persistent=true" in timer
+        assert "OnActiveSec=30min" in timer
+        assert "OnUnitInactiveSec=30min" in timer
+        assert "TimeoutStartSec=infinity" in unit
+        assert "--no-progress" in unit
         assert "systemctl --user enable --now" in stdout
     else:
         plist = plistlib.loads((out / "io.agentsview.shipper.plist").read_bytes())
@@ -257,3 +272,40 @@ def test_schedule_generates_templates_without_installing(tmp_path, monkeypatch, 
         assert plist["StartCalendarInterval"] == [{"Minute": 0}, {"Minute": 30}]
         assert "launchctl bootstrap" in stdout
     assert not (tmp_path / "state").exists()
+
+
+@pytest.mark.parametrize("override, interactive, answer, expected", [
+    (12, True, None, 12),
+    (None, False, None, 45),
+    (None, True, "", 45),
+    (None, True, "21", 21),
+])
+def test_schedule_install_interval_precedence(tmp_path, monkeypatch, capsys, override, interactive, answer, expected):
+    exe = tmp_path / "agentsview-shipper"
+    exe.touch(mode=0o700)
+    config = tmp_path / "given config.toml"
+    config.write_text('transport = "ssh"\nssh_host = "center.example.org"\nssh_path = "/srv/archive"\n'
+                      'opencode_db = "missing.db"\nschedule_interval_minutes = 45\n')
+    monkeypatch.setattr(sys, "argv", [str(exe)])
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: interactive)
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    if answer is not None:
+        monkeypatch.setattr("builtins.input", lambda prompt: answer)
+    installed = []
+
+    def install(units):
+        installed.append(units)
+        return tmp_path / "user"
+
+    monkeypatch.setattr("agentsview_shipper.cli.install_user_units", install)
+    args = ["schedule", "install", "--config", str(config)]
+    if override is not None:
+        args += ["--interval-minutes", str(override)]
+    assert main(args) == 0
+    (units,) = installed
+    timer = units["agentsview-shipper.timer"].decode()
+    service = units["agentsview-shipper.service"].decode()
+    assert f"OnActiveSec={expected}min" in timer
+    assert f"OnUnitInactiveSec={expected}min" in timer
+    assert f'"{exe}" "--config={config}" "sync" "--mode" "incremental" "--no-progress"' in service
+    assert f"every {expected} minute(s)" in capsys.readouterr().out

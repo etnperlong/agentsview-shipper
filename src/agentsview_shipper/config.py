@@ -40,6 +40,7 @@ class Config:
     rsync_bin: str
     window_days: int
     bwlimit_kib: int
+    schedule_interval_minutes: int
     password_file: Path
     state_dir: Path
     omp: Path
@@ -422,6 +423,7 @@ def _defaults(*, probe_opencode: bool) -> dict[str, object]:
         "rsync_bin": "rsync",
         "window_days": DEFAULT_WINDOW_DAYS,
         "bwlimit_kib": 0,
+        "schedule_interval_minutes": 30,
         "password_file": config_dir / "rsync.pass",
         "state_dir": state_dir,
         "omp": omp,
@@ -476,6 +478,10 @@ def _apply_setting(
     elif key == "bwlimit_kib":
         if type(value) is not int or value < 0:
             raise ValueError("config key 'bwlimit_kib' must be a nonnegative integer")
+        values[key] = value
+    elif key == "schedule_interval_minutes":
+        if type(value) is not int or value < 1:
+            raise ValueError("config key 'schedule_interval_minutes' must be a positive integer")
         values[key] = value
     else:  # pragma: no cover - CONFIG_KEYS and the branches above are in sync
         raise AssertionError(key)
@@ -679,6 +685,9 @@ def _render_template(values: dict[str, object], *, full: bool = False) -> str:
         "",
         "# Upload limit per rsync process in KiB/s (0 means unlimited).",
         f"bwlimit_kib = {int(values['bwlimit_kib'])}",
+        "",
+        "# Default interval when installing a Linux user timer.",
+        f"schedule_interval_minutes = {int(values['schedule_interval_minutes'])}",
         "",
         "# Local state directory for locks and snapshots.",
         f"state_dir = {_toml_string(str(values['state_dir']))}",

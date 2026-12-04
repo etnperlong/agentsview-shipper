@@ -77,6 +77,7 @@ def test_defaults_for_missing_file(tmp_path, isolated_env):
     assert cfg.rsync_bin == "rsync"
     assert cfg.window_days == 30
     assert cfg.bwlimit_kib == 0
+    assert cfg.schedule_interval_minutes == 30
 
     state = isolated_env / ".local" / "state" / "agentsview-shipper"
     config_dir = isolated_env / ".config" / "agentsview-shipper"
@@ -440,6 +441,7 @@ SHARED_TEMPLATE_KEYS = (
     "rsync_bin",
     "window_days",
     "bwlimit_kib",
+    "schedule_interval_minutes",
     "state_dir",
     "omp",
     "claude",

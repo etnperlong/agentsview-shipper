@@ -78,6 +78,7 @@ secrets file = {secrets}
             shipper_config = tmp_path / "shipper.toml"
             monkeypatch.setenv("OPENCODE_DB", str(tmp_path / "missing.db"))
             monkeypatch.setattr("agentsview_shipper.cli.getpass", lambda _: "random-test-password")
+            monkeypatch.setattr("agentsview_shipper.cli.inspect_schedule", lambda path: ("not installed", False))
             monkeypatch.setattr("agentsview_shipper.cli.tailscale_status", lambda: "Running")
             monkeypatch.setattr("agentsview_shipper.sync.resolve_tailnet", lambda _: "100.127.255.240")
             monkeypatch.setattr("agentsview_shipper.sync.Rsync", LoopbackRsync)

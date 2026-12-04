@@ -222,6 +222,7 @@ def test_ssh_doctor_and_push_do_not_need_tailnet_or_daemon_password(cfg, remote,
     monkeypatch.setattr(sync, "check_password_file", not_needed)
     monkeypatch.setattr("agentsview_shipper.cli.tailscale_status", not_needed)
     monkeypatch.setattr("agentsview_shipper.cli.check_password_file", not_needed)
+    monkeypatch.setattr("agentsview_shipper.cli.inspect_schedule", lambda path: ("not installed", False))
     monkeypatch.setattr("agentsview_shipper.cli.probe_rsync", lambda path: sync.RsyncCapabilities(
         version="3.5.2", zstd=True, checksum="xxh3", mkpath=True, from0=True,
     ))

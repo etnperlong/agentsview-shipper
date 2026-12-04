@@ -63,4 +63,4 @@ agentsview-shipper sync --mode backfill --dry-run
 agentsview-shipper sync --mode backfill
 ```
 
-`doctor` repeats the rsyncd dry-run handshake and exits nonzero if connectivity or authentication cannot be confirmed; it still reports local sources. It is not a write-permission test. After the first push, configure [AgentsView intake](../../../README.md#agentsview-intake) and run `agentsview-shipper schedule` if you want recurring incremental sync.
+`doctor` repeats the rsyncd dry-run handshake and exits nonzero if connectivity or authentication cannot be confirmed; it still reports local sources. It is not a write-permission test. After the first push, configure [AgentsView intake](../../../README.md#agentsview-intake) and follow the [automatic sync setup](../../../README.md#automatic-sync) for recurring incremental sync.

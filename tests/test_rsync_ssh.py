@@ -162,6 +162,7 @@ def test_real_ssh_receives_files_and_snapshot_with_group_readable_modes(
 
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     monkeypatch.setenv("OPENCODE_DB", str(tmp_path / "missing.db"))
+    monkeypatch.setattr("agentsview_shipper.cli.inspect_schedule", lambda path: ("not installed", False))
     config = tmp_path / "shipper.toml"
     answers = ("", "desk", host, str(archive), rsync_bin, "", "", "yes")
     monkeypatch.setattr(sys, "stdin", StringIO("\n".join(answers) + "\n"))

@@ -63,7 +63,7 @@ Keep real hostnames, tailnet addresses, secrets, and logs in local configuration
 agentsview-shipper sync --mode backfill        # first live push
 agentsview-shipper sync --agent omp,claude --agent codex --json
 agentsview-shipper status
-agentsview-shipper schedule                   # generates templates; prints install commands
+agentsview-shipper schedule install --interval-minutes 30  # Linux user timer
 ```
 
 Live sync prints local candidates and, when read access allows, the receiver's regular-file count and logical size for the same agent. The [Tailscale + rsyncd recipe](docs/recipe/tailscale/README.md) uses per-machine read/write modules, so inventory works over rsyncd without SSH. Authorizing reads also allows clients to download session contents; enable it only for trusted clients.
@@ -80,7 +80,7 @@ Limit upload bandwidth with `agentsview-shipper sync --agent omp --mode backfill
 
 For a live `sync --json`, each completed agent reports `literal_data_bytes` (rsync's uncompressed, unmatched file data) and `total_bytes_sent` (bytes sent by the rsync client, including transfer protocol overhead). Each counter sums that agent's file batches and snapshots, excluding the connectivity probe. A missing rsync counter is `null`, not zero. Dry-runs and skipped agents omit both fields; `bytes` remains the candidate size estimate.
 
-Incremental selects regular files modified in the last 30 days (`window_days` / `--window-days`). A resumed session becomes eligible again when its mtime changes. Keep the window **shorter** than the center's 90-day retention. Backfill ignores age and intentionally restores old source files; run it manually only. OpenCode's database is independent of the window. Use `--force` to send an unchanged database after resetting the receiver or restoring from an older backup. Scheduled jobs run incremental every 30 minutes and do not overlap. On Linux, a user manager that does not stay active after logout needs lingering if sync must continue while logged out. On macOS, the LaunchAgent runs in a logged-in session and calendar events during sleep are coalesced on wake.
+Incremental selects regular files modified in the last 30 days (`window_days` / `--window-days`). A resumed session becomes eligible again when its mtime changes. Keep the window **shorter** than the center's 90-day retention. Backfill ignores age and intentionally restores old source files; run it manually only. OpenCode's database is independent of the window. Use `--force` to send an unchanged database after resetting the receiver or restoring from an older backup.
 
 | Source | Inside a machine archive | Selected inputs |
 | --- | --- | --- |
@@ -95,6 +95,16 @@ The Antigravity scope is CLI only: no IDE data, encrypted legacy `.pb` files, OA
 The sender excludes common credential files, caches, temporary files, symlinks and SQLite sidecars. **This is not content redaction:** session files and databases can contain keys, pasted secrets, prompts, or tool output. Restrict access on the center and review any downstream embedding or backup service. Rsync never deletes remote files and replaces changed files atomically; the old version remains until the transfer is complete. It does not take a point-in-time snapshot of growing JSONL or publish a whole batch atomically. SQLite snapshots include committed WAL data, use no remote sidecars, and need temporary space roughly equal to the largest local source DB under the XDG state directory. `--force` does not bypass the incremental age cutoff for Antigravity conversations.
 
 State, the nonblocking lock, and the rotating log live in `${XDG_STATE_HOME:-$HOME/.local/state}/agentsview-shipper`. `--verbose` adds debug decisions to the log. An agent's state is committed only after all its transfers succeed; files already published before a later failure are not rolled back. A concurrent run skips with status `busy`; offline sync reports exit code 75, other failures exit 1, and argparse rejects invalid arguments with exit 2.
+
+## Automatic sync
+
+On Linux, run `agentsview-shipper schedule install` as the desktop user, without `sudo`. It writes and enables `agentsview-shipper.service` and `agentsview-shipper.timer` under `XDG_CONFIG_HOME/systemd/user` (default: `~/.config/systemd/user`). The service uses the installed executable and absolute config path, including any `--config PATH` override. It runs incremental sync and inherits settings such as `bwlimit_kib` from that config.
+
+Set the interval with `--interval-minutes N`, or answer the prompt when installing from a terminal. The default is `schedule_interval_minutes` from TOML (30 if unset); noninteractive installation uses that default without prompting. Changing the interval requires re-running the installer. Install schedules the first run after one interval, not immediately. After each run finishes, the timer waits a full interval before triggering again. It does not replay missed runs while the user manager is inactive. A manual sync using the same state directory shares the nonblocking lock, so a competing run skips rather than waiting.
+
+Re-run install to update a shipper-managed timer. The installer refuses to overwrite manually authored or legacy files; if migrating a manually installed timer, review it and move its unit files aside before installing. Keep the user manager running after logout if you need unattended sync (`loginctl enable-linger` where appropriate). An SSH-based schedule must have access to its noninteractive key or a working SSH agent in the systemd user environment.
+
+`agentsview-shipper doctor` reports the Linux timer state and flags misconfigured active units. Use `systemctl --user list-timers agentsview-shipper.timer` for the next run, `journalctl --user -u agentsview-shipper.service` for logs, and `systemctl --user disable --now agentsview-shipper.timer` to stop future runs. To generate files without activating anything, use `agentsview-shipper schedule` (also the macOS LaunchAgent setup path). The macOS template retains its fixed 30-minute calendar schedule.
 
 ## AgentsView intake
 

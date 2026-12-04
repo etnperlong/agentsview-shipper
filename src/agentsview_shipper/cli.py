@@ -1,5 +1,6 @@
 import argparse
 import json
+import platform
 import shlex
 import sqlite3
 import sys
@@ -19,7 +20,9 @@ from .config import (
     save_setup_config,
 )
 from .progress import format_size as _size
-from .schedule import generate_schedule
+from .schedule import generate_schedule, systemd_schedule
+from .scheduler_doctor import inspect_schedule
+from .scheduler_install import install_user_units
 from .sources import antigravity_db, db_signature, scan
 from .state import SyncBusy, read_state
 from .sync import (
@@ -33,14 +36,14 @@ from .sync import (
 from .transport import RsyncCapabilities, TransportError, probe_rsync, tailscale_status
 
 
-def _days(value: str) -> int:
+def _positive_int(value: str) -> int:
     try:
-        days = int(value)
-        if days > 0:
-            return days
+        number = int(value)
+        if number > 0:
+            return number
     except ValueError:
         pass
-    raise argparse.ArgumentTypeError("expected a positive number of days")
+    raise argparse.ArgumentTypeError("expected a positive integer")
 
 
 def _agents(values: list[str] | None) -> tuple[str, ...]:
@@ -65,7 +68,7 @@ def _parser() -> argparse.ArgumentParser:
     sync.add_argument("--mode", choices=("incremental", "backfill"), default="incremental")
     sync.add_argument("--agent", action="append", metavar="NAME[,NAME...]",
                       help=f"Select {', '.join(AGENTS)} or all (default); repeatable")
-    sync.add_argument("--window-days", type=_days, metavar="DAYS", help="Override the mtime window")
+    sync.add_argument("--window-days", type=_positive_int, metavar="DAYS", help="Override the mtime window")
     sync.add_argument("--dry-run", action="store_true", help="Plan locally without network or writes")
     sync.add_argument("--force", action="store_true", help="Resend eligible unchanged databases")
     sync.add_argument("--verbose", action="store_true", help="Enable debug logging")
@@ -77,8 +80,11 @@ def _parser() -> argparse.ArgumentParser:
     sync.add_argument("--inventory-via-ssh", action="store_true",
                       help="Use configured ssh_host and ssh_path for remote inventory only")
     commands.add_parser("status", help="Show the most recent successful run per agent")
-    schedule = commands.add_parser("schedule", help="Generate scheduler templates without installing them")
+    schedule = commands.add_parser("schedule", help="Generate a template or install the Linux user timer")
+    schedule.add_argument("action", nargs="?", choices=("install",), help="Install and enable the Linux timer")
     schedule.add_argument("--output-dir", type=Path, metavar="DIR", help="Template output directory")
+    schedule.add_argument("--interval-minutes", type=_positive_int, metavar="MINUTES",
+                          help="Linux interval after completion (overrides config)")
     for command in commands.choices.values():
         command.add_argument("--config", metavar="PATH", default=argparse.SUPPRESS,
                              help="Override the XDG configuration file")
@@ -254,6 +260,9 @@ def _doctor(cfg: Config, config: Path) -> int:
     print(f"Config: {config} ({'present' if config.is_file() else 'using defaults'})")
     print(f"Machine: {cfg.machine_name}; transport: {cfg.transport}")
     issues = False
+    schedule, schedule_issue = inspect_schedule(config)
+    print(f"Automatic sync: {schedule}")
+    issues |= schedule_issue
     if cfg.transport == "tailscale":
         print(f"rsyncd module: {cfg.rsync_module}")
         try:
@@ -340,6 +349,43 @@ def _report(report: dict, emit_json: bool) -> None:
             print(f"Warning: {agent}: {result['error']}", file=sys.stderr)
 
 
+def _schedule(cfg: Config, config: Path, args: argparse.Namespace) -> int:
+    interval = args.interval_minutes
+    if args.action != "install":
+        directory = args.output_dir or cfg.state_dir / "schedule"
+        if interval is None:
+            interval = cfg.schedule_interval_minutes if platform.system() == "Linux" else 30
+        print(generate_schedule(directory.expanduser().absolute(), config, interval))
+        return 0
+
+    if platform.system() != "Linux":
+        raise ValueError("Automatic installation requires Linux systemd; use schedule for a template.")
+    if args.output_dir is not None:
+        raise ValueError("--output-dir is only for template generation.")
+    if not config.is_file():
+        raise ValueError("Create a configuration with agentsview-shipper config before installing the timer.")
+    _check_endpoint(cfg)
+    if cfg.transport == "tailscale":
+        check_password_file(cfg.password_file)
+    if interval is None:
+        interval = cfg.schedule_interval_minutes
+        if sys.stdin.isatty():
+            try:
+                interval = _positive_int(_prompt("Sync interval in minutes", interval))
+            except argparse.ArgumentTypeError as exc:
+                raise ValueError(str(exc)) from None
+            except EOFError:
+                print("Schedule installation cancelled.", file=sys.stderr)
+                return 1
+    try:
+        directory = install_user_units(systemd_schedule(config, interval))
+    except RuntimeError as exc:
+        raise ValueError(str(exc)) from None
+    print(f"Enabled agentsview-shipper.timer (every {interval} minute(s) after completion).")
+    print(f"User units: {directory}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
@@ -368,8 +414,7 @@ def main(argv: list[str] | None = None) -> int:
             case "status":
                 _status(cfg)
             case "schedule":
-                directory = args.output_dir or cfg.state_dir / "schedule"
-                print(generate_schedule(directory.expanduser().absolute(), path))
+                return _schedule(cfg, path, args)
             case "sync":
                 try:
                     agents = _agents(args.agent)
